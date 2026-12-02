@@ -106,7 +106,7 @@ jobs:
         run: |
           python -m pip install --target addon torch torchaudio demucs --extra-index-url https://download.pytorch.org/whl/cpu
           # the app already bundles these; keep its copies authoritative
-          Get-ChildItem addon -Directory | Where-Object { $_.Name -match '^(numpy|scipy|soundfile|_soundfile|setuptools|pip|bin)([-_.].*)?$' } | Remove-Item -Recurse -Force
+          Get-ChildItem addon -Directory | Where-Object { $_.Name -match '^(numpy|scipy|soundfile|_soundfile|pip|bin)([-_.].*)?$' } | Remove-Item -Recurse -Force
           Get-ChildItem addon -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
           $py = python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
           @{ python = $py; version = "${{ needs.version.outputs.tag }}"; engine = "demucs" } | ConvertTo-Json | Set-Content addon\addon.json
