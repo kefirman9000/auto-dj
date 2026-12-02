@@ -1,7 +1,11 @@
 name: Windows release
 
+# A release is published automatically whenever djautomix/__init__.py has a
+# __version__ that doesn't have a GitHub release yet. To ship an update:
+# bump __version__, commit, push to main.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   release:
     types: [published]
@@ -10,16 +14,38 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     runs-on: windows-latest
     env:
-      TAG: ${{ github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name) || '' }}
-    concurrency:
-      group: release-${{ github.event.release.tag_name || github.ref_name }}
-      cancel-in-progress: true
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Work out version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.release.tag_name }}"
+          if (-not $tag -and "${{ github.ref_type }}" -eq "tag") { $tag = "${{ github.ref_name }}" }
+          if (-not $tag) {
+            $m = Select-String -Path djautomix/__init__.py -Pattern '__version__ = "(.+)"'
+            $tag = "v" + $m.Matches[0].Groups[1].Value
+          }
+          $publish = "true"
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "branch") {
+            gh release view $tag --repo "${{ github.repository }}" *> $null
+            if ($LASTEXITCODE -eq 0) { $publish = "false" }
+            $global:LASTEXITCODE = 0
+          }
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") { $publish = "false" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "publish=$publish" >> $env:GITHUB_OUTPUT
+          Write-Host "tag=$tag publish=$publish"
 
       - uses: actions/setup-python@v5
         with:
@@ -31,11 +57,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Stamp version from tag
-        if: env.TAG != ''
+      - name: Stamp version
         shell: pwsh
         run: |
-          $v = "$env:TAG".TrimStart("v")
+          $v = "${{ steps.ver.outputs.tag }}".TrimStart("v")
           (Get-Content djautomix/__init__.py) -replace '__version__ = ".*"', "__version__ = `"$v`"" | Set-Content djautomix/__init__.py
           Get-Content djautomix/__init__.py
 
@@ -54,7 +79,7 @@ jobs:
       - name: Zip
         shell: pwsh
         run: |
-          $name = if ("$env:TAG" -ne "") { "DJAutoMix-$env:TAG-windows.zip" } else { "DJAutoMix-dev-windows.zip" }
+          $name = "DJAutoMix-${{ steps.ver.outputs.tag }}-windows.zip"
           Compress-Archive -Path dist\DJAutoMix -DestinationPath $name
           "ZIP_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -64,9 +89,12 @@ jobs:
           path: ${{ env.ZIP_NAME }}
 
       - name: Publish GitHub release
-        if: env.TAG != ''
+        if: steps.ver.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.TAG }}
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: DJ AutoMix ${{ steps.ver.outputs.tag }}
           files: ${{ env.ZIP_NAME }}
           overwrite_files: true
+          generate_release_notes: true

@@ -54,11 +54,7 @@ python main.py
 
 ## Making a release
 
-Publish a new release on GitHub (Releases → *Draft a new release* → tag `v1.0.1`), or push a `v*` tag. GitHub Actions builds the Windows app, smoke-tests it, and attaches `DJAutoMix-v1.0.1-windows.zip` to the release, which the in-app updater picks up.
-
-```
-gh release create v1.0.1 --title "v1.0.1" --notes "What changed"
-```
+Bump `__version__` in `djautomix/__init__.py` (e.g. `1.0.1`), commit and push to `main`. GitHub Actions builds the Windows app, smoke-tests it, and publishes release `v1.0.1` with `DJAutoMix-v1.0.1-windows.zip`. Every installed copy then offers the update through **Check for Updates**. Publishing a release or pushing a `v*` tag by hand also works.
 
 ## Project layout
 
