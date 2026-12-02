@@ -48,6 +48,17 @@ def _fix_streams(log_path=None):
 if __name__ == "__main__":
     multiprocessing.freeze_support()
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    marker = os.environ.get("DJAUTOMIX_UPDATE_MARKER")
+    if marker and len(sys.argv) == 1:
+        # started by the updater during the CI update test: prove we relaunched
+        with open(marker, "w") as f:
+            f.write(os.path.abspath(sys.executable))
+        sys.exit(0)
+    if len(sys.argv) >= 3 and sys.argv[1] == "--test-update":
+        _fix_streams(sys.argv[2] + ".log")
+        from djautomix import updater
+        updater.install_and_restart(sys.argv[2])
+        os._exit(0)
     if len(sys.argv) >= 4 and sys.argv[1] == "--selftest":
         _fix_streams(sys.argv[3] + ".log")
         try:

@@ -100,6 +100,22 @@ jobs:
           if ($p.ExitCode -ne 0 -or -not (Test-Path st\out.wav)) { throw "selftest failed ($($p.ExitCode))" }
           Write-Host "Selftest OK: $((Get-Item st\out.wav).Length) bytes"
 
+      - name: Update + restart test
+        if: matrix.flavor == 'standard'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\DJAutoMix -DestinationPath upd.zip
+          New-Item -ItemType Directory -Force installed | Out-Null
+          Copy-Item -Recurse dist\DJAutoMix installed\
+          $marker = Join-Path $PWD "relaunched.txt"
+          $env:DJAUTOMIX_UPDATE_MARKER = $marker
+          Start-Process -FilePath "installed\DJAutoMix\DJAutoMix.exe" -ArgumentList "--test-update",(Resolve-Path upd.zip) -Wait
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $marker); $i++) { Start-Sleep 1 }
+          Get-Content "$env:TEMP\DJAutoMix_update.log" -ErrorAction SilentlyContinue
+          if (-not (Test-Path $marker)) { throw "app did not restart after update" }
+          Write-Host "Restarted: $(Get-Content $marker)"
+          Remove-Item Env:DJAUTOMIX_UPDATE_MARKER
+
       - name: Zip
         shell: pwsh
         run: |

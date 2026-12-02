@@ -986,12 +986,21 @@ class MainWindow(QMainWindow):
         self._dl.start()
 
     def _install_update(self, zip_path):
+        self.status.setText("Installing update - DJ AutoMix will restart…")
         try:
             updater.install_and_restart(zip_path)
         except Exception as e:
             QMessageBox.warning(self, APP_NAME, f"Install failed:\n{e}")
             return
-        QApplication.quit()
+        # leave immediately: background threads / worker processes must not keep us alive
+        if self.analyzer:
+            self.analyzer.stop()
+        if self.render_worker:
+            self.render_worker.cancel()
+        if self.player:
+            self.player.stop()
+        QApplication.processEvents()
+        os._exit(0)
 
     def closeEvent(self, e):
         if self.analyzer:
