@@ -54,11 +54,10 @@ python main.py
 
 ## Making a release
 
-Push a version tag. GitHub Actions builds the Windows app, smoke-tests it, and publishes the release that the in-app updater picks up:
+Publish a new release on GitHub (Releases → *Draft a new release* → tag `v1.0.1`), or push a `v*` tag. GitHub Actions builds the Windows app, smoke-tests it, and attaches `DJAutoMix-v1.0.1-windows.zip` to the release, which the in-app updater picks up.
 
 ```
-git tag v1.0.1
-git push origin v1.0.1
+gh release create v1.0.1 --title "v1.0.1" --notes "What changed"
 ```
 
 ## Project layout
