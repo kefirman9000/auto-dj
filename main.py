@@ -30,10 +30,26 @@ def selftest(folder, out):
     print("SELFTEST OK", os.path.getsize(out), flush=True)
 
 
+def _fix_streams(log_path=None):
+    """Windowed (no-console) builds have sys.stdout/stderr = None, which breaks
+    libraries that print (e.g. PyTorch's model download). Send output to a log."""
+    if sys.stdout is None or sys.stderr is None:
+        if log_path is None:
+            d = os.path.join(os.path.expanduser("~"), ".djautomix_cache")
+            os.makedirs(d, exist_ok=True)
+            log_path = os.path.join(d, "djautomix.log")
+        f = open(log_path, "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = f
+        if sys.stderr is None:
+            sys.stderr = f
+
+
 if __name__ == "__main__":
     multiprocessing.freeze_support()
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     if len(sys.argv) >= 4 and sys.argv[1] == "--selftest":
+        _fix_streams(sys.argv[3] + ".log")
         try:
             selftest(sys.argv[2], sys.argv[3])
         except Exception:
@@ -42,5 +58,6 @@ if __name__ == "__main__":
                 traceback.print_exc(file=f)
             sys.exit(1)
         sys.exit(0)
+    _fix_streams()
     from djautomix.gui import main
     main()

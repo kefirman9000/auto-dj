@@ -95,6 +95,7 @@ jobs:
           python tools/make_test_songs.py st
           if ($env:DJ_FLAVOR -eq "ai") { $env:DJAUTOMIX_STEMS = "demucs" } else { $env:DJAUTOMIX_STEMS = "dsp" }
           $p = Start-Process -FilePath "dist\DJAutoMix\DJAutoMix.exe" -ArgumentList "--selftest","st","st\out.wav" -Wait -PassThru
+          if (Test-Path st\out.wav.log) { Get-Content st\out.wav.log }
           if (Test-Path st\out.wav.error.txt) { Get-Content st\out.wav.error.txt }
           if ($p.ExitCode -ne 0 -or -not (Test-Path st\out.wav)) { throw "selftest failed ($($p.ExitCode))" }
           Write-Host "Selftest OK: $((Get-Item st\out.wav).Length) bytes"
