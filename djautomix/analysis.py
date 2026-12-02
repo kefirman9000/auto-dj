@@ -11,7 +11,7 @@ import librosa
 import scipy.ndimage
 import scipy.signal
 
-ANALYSIS_VERSION = 16
+ANALYSIS_VERSION = 17
 SR = 22050
 HOP = 512
 
@@ -385,6 +385,41 @@ def _fit_grid(beat_times, oenv, duration):
     return period, t0, stability
 
 
+def k_weighting(y, sr):
+    """ITU-R BS.1770 K-weighting (high shelf + RLB high-pass), any sample rate."""
+    import scipy.signal as sg
+
+    def biquad(kind, fc, q, gain_db=0.0):
+        A = 10 ** (gain_db / 40)
+        w = 2 * np.pi * fc / sr
+        cw, sw = np.cos(w), np.sin(w)
+        al = sw / (2 * q)
+        if kind == "shelf":
+            b = [A * ((A + 1) + (A - 1) * cw + 2 * np.sqrt(A) * al), -2 * A * ((A - 1) + (A + 1) * cw),
+                 A * ((A + 1) + (A - 1) * cw - 2 * np.sqrt(A) * al)]
+            a = [(A + 1) - (A - 1) * cw + 2 * np.sqrt(A) * al, 2 * ((A - 1) - (A + 1) * cw),
+                 (A + 1) - (A - 1) * cw - 2 * np.sqrt(A) * al]
+        else:
+            b = [(1 + cw) / 2, -(1 + cw), (1 + cw) / 2]
+            a = [1 + al, -2 * cw, 1 - al]
+        return np.array(b) / a[0], np.array(a) / a[0]
+
+    b1, a1 = biquad("shelf", 1681.97, 0.7072, 3.9998)
+    b2, a2 = biquad("hp", 38.135, 0.5003)
+    return sg.lfilter(b2, a2, sg.lfilter(b1, a1, y))
+
+
+def k_weighted_bar_loudness(y, sr, bar_times):
+    """Perceived loudness (LUFS-style, mono) of every bar."""
+    yk = k_weighting(y, sr)
+    out = []
+    for a, b in zip(bar_times[:-1], bar_times[1:]):
+        seg = yk[int(max(0, a) * sr):int(max(0, b) * sr)]
+        ms = float(np.mean(seg ** 2)) if len(seg) else 0.0
+        out.append(-0.691 + 10 * np.log10(ms + 1e-12))
+    return np.maximum(np.array(out), -70.0)
+
+
 def _band_env(y, sr, lo_hz, hi_hz, frame=64):
     """Attack envelope of a frequency band: positive log-energy flux at ~3 ms frames."""
     import scipy.signal as sg
@@ -732,6 +767,7 @@ def analyze(path):
     # loudness: rms of the loudest 30% of bars
     loud = np.sort(R_db)[int(len(R_db) * 0.7):]
     loudness_db = float(loud.mean())
+    bar_lufs = k_weighted_bar_loudness(y, sr, bar_times)
 
     key = detect_key(y, sr)
     title = os.path.splitext(os.path.basename(path))[0]
@@ -753,6 +789,7 @@ def analyze(path):
         "first_drop_bar": first_drop_bar,
         "outro_start_bar": int(outro_start_bar),
         "loudness_db": round(loudness_db, 2),
+        "bar_lufs": [round(float(v), 2) for v in bar_lufs],
         "bar_energy": [round(float(v), 3) for v in be],
         "avg_energy": round(float(np.mean(be)), 3),
         **key,

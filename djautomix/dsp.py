@@ -431,3 +431,58 @@ def _render_rubberband(x, tmap, mix_t0, n_out, pitch_pts=None):
     for c in range(C):
         out[:, c] = np.interp(src, yi, y[:, c], left=0.0, right=0.0)
     return out
+
+
+# ======================================================== master limiter
+class Limiter:
+    """Look-ahead peak limiter (stateful, so audio can be fed in chunks).
+
+    Gain drops just before a peak (look-ahead) and recovers with a release
+    time, keeping the output under `ceiling` without the distortion a clipper
+    adds. Output is delayed by the look-ahead (see .latency)."""
+
+    BLOCK = 64
+
+    def __init__(self, ceiling_db=-0.5, lookahead_ms=5.0, release_ms=120.0):
+        self.ceiling = 10 ** (ceiling_db / 20)
+        self.la = int(round(lookahead_ms / 1000 * SR / self.BLOCK)) * self.BLOCK
+        self.latency = self.la
+        self.rel_step = self.BLOCK / (release_ms / 1000 * SR)     # max gain rise per block
+        self.delay = np.zeros((self.la, 2), np.float32)
+        self.pending = np.zeros((0, 2), np.float32)
+        self.g_prev = 1.0
+        self.req_prev = 1.0
+
+    def process(self, x):
+        x = np.concatenate([self.pending, np.asarray(x, np.float32)])
+        n = (len(x) // self.BLOCK) * self.BLOCK
+        self.pending = x[n:]
+        x = x[:n]
+        if n == 0:
+            return np.zeros((0, 2), np.float32)
+        z = np.concatenate([self.delay, x])          # z[i] is output sample i (delayed by la)
+        self.delay = z[-self.la:] if self.la else self.delay
+        B = self.BLOCK
+        nb = n // B
+        # peak of each block of the *input* side (look-ahead) and of the delayed side
+        pk_in = np.abs(z[self.la:self.la + n]).reshape(nb, B, 2).max(axis=(1, 2))
+        pk_out = np.abs(z[:n]).reshape(nb, B, 2).max(axis=(1, 2))
+        req = np.minimum(1.0, self.ceiling / np.maximum(np.maximum(pk_in, pk_out), 1e-9))
+        g = np.empty(nb + 1)
+        g[0] = self.g_prev
+        prev_req = self.req_prev
+        for k in range(nb):
+            r = min(req[k], prev_req)                 # look-behind one block
+            gk = min(r, g[k] + self.rel_step)
+            g[k + 1] = gk
+            prev_req = req[k]
+        self.g_prev, self.req_prev = g[-1], req[-1]
+        # per-sample gain: ramp between block gains (never above either neighbour's requirement)
+        ramps = np.linspace(0, 1, B, endpoint=False)
+        gs = (g[:-1, None] * (1 - ramps) + g[1:, None] * ramps).reshape(-1)
+        out = z[:n] * gs[:, None]
+        return np.clip(out, -self.ceiling, self.ceiling).astype(np.float32)
+
+    def flush(self):
+        tail = np.concatenate([self.pending, np.zeros((self.la + self.BLOCK, 2), np.float32)])
+        return self.process(tail)

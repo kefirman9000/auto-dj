@@ -115,22 +115,25 @@ def render(plan, out_path, keylock=True, progress=None, cancel=None):
             del x, y
         mm.flush()
 
-        # --- master: soft-knee limiter + export
+        # --- master: look-ahead limiter + export
         prog(0.92, "Mastering")
         CH = SR * 30
-        peak = 0.0
-        for s in range(0, N, CH):
-            peak = max(peak, float(np.abs(mm[s:s + CH]).max()))
-        master = 1.0 if peak <= 1.6 else 1.6 / peak
         ext = os.path.splitext(out_path)[1].lower()
         wav_path = out_path if ext in (".wav", ".flac") else os.path.join(tmpdir, "mix.wav")
         subtype = "PCM_16" if ext != ".flac" else "PCM_24"
+        lim = dsp.Limiter()
+        skip = lim.latency
+        written = 0
         with sf.SoundFile(wav_path, "w", SR, 2, subtype=subtype) as fo:
-            for s in range(0, N, CH):
-                c = mm[s:s + CH] * master
-                c = _soft_clip(c)
+            for s0 in range(0, N, CH):
+                c = lim.process(mm[s0:s0 + CH])
+                if skip:
+                    d = min(skip, len(c))
+                    c, skip = c[d:], skip - d
                 fo.write(c)
-                prog(0.92 + 0.06 * s / N, "Writing audio")
+                written += len(c)
+                prog(0.92 + 0.06 * s0 / N, "Writing audio")
+            fo.write(lim.flush()[: max(0, N - written)])
         if ext == ".mp3":
             prog(0.98, "Encoding MP3")
             _to_mp3(wav_path, out_path)

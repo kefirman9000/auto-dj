@@ -91,7 +91,8 @@ class Settings:
     stems: str = "dsp"                  # "off" | "dsp" | "demucs"
     key_mode: str = "shift"             # "off" | "shift" | "glide_back" | "slide"
     max_key_shift: int = 2              # semitones
-    drops_per_song: str = "one"         # "one" (next song's drop replaces the 2nd drop) | "all"
+    drops_per_song: str = "one"         # "one": play one drop per song, then mix out | "all"
+    max_drop_bars: int = 64             # in one-drop mode, how much of the drop to play (0 = whole drop)
     pre_roll_bars: int = 8              # incoming build under the outgoing track on cut styles
     styles: set = field(default_factory=lambda: set(STYLES))
     fx: set = field(default_factory=lambda: set(FX) - {"none"})
@@ -100,6 +101,7 @@ class Settings:
     seed: int = 7
     min_play_bars: int = 24
     target_db: float = -14.0
+    level_match: bool = True            # match perceived loudness (LUFS) of what's actually played
     overrides: dict = field(default_factory=dict)   # {(pathA, pathB): {"style":..,"fx":..}}
 
 
@@ -244,7 +246,11 @@ class Planner:
                 spd = 1.0
         else:
             m, spd = 1.0, 1.0
-        plans.append(self._new_plan(t0, m, play_from=0.0, mix_start=0.0, speed=spd))
+        start_bar = 0
+        if s.drops_per_song == "one" and t0.get("first_drop_bar"):
+            start_bar = max(0, t0["first_drop_bar"] - 16)     # start just before the first drop
+        start_t = max(0.0, bar_time(t0, start_bar)) if start_bar else 0.0
+        plans.append(self._new_plan(t0, m, play_from=start_t, mix_start=0.0, speed=spd))
 
         last_style = None
         for i in range(1, len(tracks)):
@@ -260,15 +266,22 @@ class Planner:
         # last track plays out to the end
         L = plans[-1]
         L["play_to"] = L["track"]["duration"]
-        L["env"]["vol"] += [(L["tmap"].nat_to_mix(L["play_to"]) - 3.0, 1.0),
-                            (L["tmap"].nat_to_mix(L["play_to"]), 0.0)]
+        fade_s = 3.0
+        if s.drops_per_song == "one":
+            _ds, de = self._drop_exit(L)
+            lt = L["track"]
+            end_bar = min(lt["nbars"], de + 8)
+            L["play_to"] = min(lt["duration"], bar_time(lt, end_bar))
+            fade_s = 8 * 4 * lt["period"] / L["mult"] / max(1e-6, L["speed_pts"][-1][1])
+        Lend = L["tmap"].nat_to_mix(L["play_to"])
+        L["env"]["vol"] += curve(Lend - fade_s, Lend, 1.0, 0.0, "out")
         aux = [ax for p in plans for ax in p.get("aux", [])]
         for p in plans + aux:
             p["mix_end"] = float(p["tmap"].nat_to_mix(p["play_to"]))
-            p["gain_db"] = float(np.clip(s.target_db - p["track"]["loudness_db"], -12, 12))
+            p["gain_db"] = self._level_gain(p)
             p["mix_start_play"] = float(p["tmap"].nat_to_mix(p["play_from"]))
         for ax in aux:
-            ax["gain_db"] = float(np.clip(s.target_db - ax["track"]["loudness_db"], -12, 12))
+            ax["gain_db"] = next((q["gain_db"] for q in plans if q["track"]["path"] == ax["track"]["path"]), 0.0)
         total = max(p["mix_end"] for p in plans)
         for e in fx_events:
             total = max(total, e["mix_end"])
@@ -331,6 +344,43 @@ class Planner:
         self.fx_count[fx] = self.fx_count.get(fx, 0) + 1
         return style, fx
 
+    TARGET_LUFS = -11.0
+
+    def _level_gain(self, P):
+        """Gain so the part of this song that's actually heard sits at the same
+        perceived loudness as every other song (K-weighted, loudest half of the
+        played bars). Falls back to plain RMS for old analyses."""
+        tr = P["track"]
+        if not self.s.level_match:
+            return 0.0
+        lufs = tr.get("bar_lufs")
+        if not lufs:
+            return float(np.clip(self.s.target_db - tr["loudness_db"], -12, 12))
+        bt = tr["bar_times"]
+        b0 = max(0, time_to_bar(tr, P["play_from"]))
+        b1 = min(len(lufs), max(b0 + 1, time_to_bar(tr, P["play_to"])))
+        vals = np.array(lufs[b0:b1] or lufs)
+        top = np.sort(vals)[len(vals) // 2:]                   # the louder half (the drop)
+        loud = 10 * np.log10(np.mean(10 ** (top / 10)) + 1e-12)
+        return float(np.clip(self.TARGET_LUFS - loud, -12, 12))
+
+    def _drop_exit(self, A):
+        """One-drop mode: the drop this song is playing now, and the bar where we
+        leave it (drop end, capped to max_drop_bars from the drop start)."""
+        a = A["track"]
+        entry = time_to_bar(a, A["in_end"])
+        hs = [h for h in highs(a) if h["end_bar"] > entry + 2]
+        if hs:
+            h = hs[0]
+            ds, de = max(h["start_bar"], entry), h["end_bar"]
+            cap = self.s.max_drop_bars
+            if cap:
+                de = min(de, h["start_bar"] + cap)
+        else:
+            ds, de = entry, entry + 32
+        de = int(min(a["nbars"], max(de, ds + 8)))
+        return ds, de
+
     def _next_drop(self, A):
         """The next *real* drop after the one currently playing: it must come
         after a breakdown/build of 8+ bars, and the song must have played for
@@ -353,11 +403,14 @@ class Planner:
         bh = highs(b)
         classic = self.s.transition_feel == "classic"
         ok = {"fade"} if classic else {"echo_out", "fade"}
+        if self.s.drops_per_song == "one":
+            # one drop per song: leave right after this song's drop
+            if beatmatched and bh and bh[0]["start_bar"] >= 4:
+                return {"build_blend"}
+            return ok
         nd = self._next_drop(A)
         if beatmatched and nd is not None and bh and bh[0]["start_bar"] >= 8:
             ok.add("build_blend")
-        if self.s.drops_per_song == "one" and "build_blend" in ok:
-            return {"build_blend"}
         if classic:
             if beatmatched:
                 ok.add("blend")
@@ -641,16 +694,23 @@ class Planner:
         g = {"pre": 0, "post": 0}
 
         if style == "build_blend":
-            nd = self._next_drop(A)
-            a_anchor = nd["start_bar"]
             b_anchor = bh[0]["start_bar"]
-            # A's breakdown+build length before its next drop
-            prev_high = [h for h in highs(a) if h["end_bar"] <= a_anchor]
-            R = a_anchor - (prev_high[-1]["end_bar"] if prev_high else entry)
-            want = max(R, 16)
             min_bars = 4 * math.ceil(28.0 / (240.0 / T) / 4)
-            target = int(min(max(want, min_bars), 32 if T < 150 else 48))
-            target = min(target, a_anchor - entry - 4)
+            if s.drops_per_song == "one":
+                # B's run-up plays over what comes after A's drop; B drops as A leaves
+                ds, de = self._drop_exit(A)
+                target = int(min(max(16, min_bars), 32 if T < 150 else 48))
+                a_anchor = int(min(a["nbars"], de + target))
+                target = min(target, a_anchor - ds - 8)
+            else:
+                nd = self._next_drop(A)
+                a_anchor = nd["start_bar"]
+                # A's breakdown+build length before its next drop
+                prev_high = [h for h in highs(a) if h["end_bar"] <= a_anchor]
+                R = a_anchor - (prev_high[-1]["end_bar"] if prev_high else entry)
+                want = max(R, 16)
+                target = int(min(max(want, min_bars), 32 if T < 150 else 48))
+                target = min(target, a_anchor - entry - 4)
             pre = max(4, min(b_anchor, target))
             loop = None
             if target - pre >= 4 and b_anchor >= 4:
@@ -717,6 +777,17 @@ class Planner:
             bstart = prevB["start_bar"] if prevB else max(0, fd - 8)
             b_anchor = max(0, min(bstart, fd - 8))
             g.update(a_anchor=a_anchor, b_anchor=b_anchor, post=0 if fx == "echo" else 8)
+        elif style == "fade" and s.drops_per_song == "one":
+            mixbar = 240.0 / T
+            L = 16 if A.get("_beatmatched", True) else 4
+            L = int(max(L, 4 * math.ceil((20.0 if L >= 16 else 8.0) / mixbar / 4)))
+            _ds, de = self._drop_exit(A)
+            a_anchor = int(min(de, max(entry + 4, a["nbars"] - L)))
+            g.update(a_anchor=a_anchor, b_anchor=0, post=min(L, max(1, a["nbars"] - a_anchor)), fade_bars=L)
+        elif style == "echo_out" and s.drops_per_song == "one":
+            _ds, de = self._drop_exit(A)
+            b0 = min(B["intro_bars"], 8) if B["intro_bars"] >= 4 else 0
+            g.update(a_anchor=int(de), b_anchor=b0, roll=b0)
         elif style == "fade":
             mixbar = 240.0 / T
             L = 16 if A.get("_beatmatched", True) else 4

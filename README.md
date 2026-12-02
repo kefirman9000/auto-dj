@@ -31,7 +31,8 @@ The app checks for new versions on startup. Click **⟳ Check for Updates** to d
 - **Keylock** (built-in variable-rate WSOLA) or vinyl-style pitch-follows-speed
 
 **Transitions** (the "Feel" setting picks the mix: Smooth, Mixed or Energetic)
-- **One drop per song** (default): each song plays its drop, then the next song's intro and build blend in over the breakdown while the current song slowly fades, so the *next* drop is the next song's. Short intros are looped to keep the blend long.
+- **One drop per song** (default, short mixes): the first song starts just before its drop; each song plays its drop (whole drop up to 64 bars, or 32 / 16 bars), then the next song's intro and build blend in over what follows while the current song fades out, so the next drop is the next song's. A 4-song mix comes out around 5-9 minutes. Short intros are looped to keep the blend long. Choose **Songs → Full songs** to play everything.
+- **Level matching:** every song is set to the same perceived loudness (LUFS), measured on the part that's actually played, with a look-ahead limiter on the output.
 - Long equal-power fades, 30+ seconds at any tempo (16–64 bars)
 
 | Style | What happens |

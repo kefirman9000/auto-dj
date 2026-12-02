@@ -476,6 +476,11 @@ class MainWindow(QMainWindow):
         f1.addRow("Slide", self.c_slide)
         f1.addRow("Max tempo change", self.s_stretch)
         f1.addRow(self.k_keylock)
+        self.k_level = QCheckBox("Level matching (even out song volumes)")
+        self.k_level.setChecked(True)
+        self.k_level.setToolTip("Sets each song to the same perceived loudness (LUFS) based on the part that's "
+                                "actually played, with a limiter on the output")
+        f1.addRow(self.k_level)
         f1.addRow("Key matching", self.c_key)
         f1.addRow("", self.s_keymax)
 
@@ -485,9 +490,14 @@ class MainWindow(QMainWindow):
         self.c_feel = QComboBox()
         for k, v in FEELS.items():
             self.c_feel.addItem(v, k)
+        self.c_feel.setCurrentIndex(self.c_feel.findData(Settings().transition_feel))
         self.c_drops = QComboBox()
-        self.c_drops.addItem("One drop per song (next drop = next song)", "one")
-        self.c_drops.addItem("Play every drop", "all")
+        self.c_drops.addItem("One drop per song (short mix)", "one")
+        self.c_drops.addItem("Full songs (every drop)", "all")
+        self.c_droplen = QComboBox()
+        for lbl, v in (("Whole drop (up to 64 bars)", 64), ("Up to 32 bars", 32), ("Up to 16 bars", 16),
+                       ("Whole drop, however long", 0)):
+            self.c_droplen.addItem(lbl, v)
         self.c_stems = QComboBox()
         for k in ("off", "dsp", "demucs"):
             self.c_stems.addItem(stem_mod.ENGINE_LABELS[k], k)
@@ -504,7 +514,8 @@ class MainWindow(QMainWindow):
         shw = QWidget()
         shw.setLayout(sh)
         ff.addRow("Feel", self.c_feel)
-        ff.addRow("Drops", self.c_drops)
+        ff.addRow("Songs", self.c_drops)
+        ff.addRow("Drop length", self.c_droplen)
         ff.addRow("Stems", shw)
         v2.addLayout(ff)
         v2.addWidget(QLabel("<span style='color:#7b8494'>Mix styles auto picks from:</span>"))
@@ -560,11 +571,11 @@ class MainWindow(QMainWindow):
 
         self.c_stems.currentIndexChanged.connect(self._stems_changed)
         for wdg in [self.c_order, self.c_tempo, self.c_slide, self.c_len, self.c_key, self.c_feel,
-                    self.c_drops]:
+                    self.c_drops, self.c_droplen]:
             wdg.currentIndexChanged.connect(self.settings_changed)
         for wdg in [self.s_bpm, self.s_stretch, self.s_seed, self.s_keymax]:
             wdg.valueChanged.connect(self.settings_changed)
-        for wdg in [self.k_slide, self.k_keylock, self.k_effects, *self.k_styles.values(), *self.k_fx.values()]:
+        for wdg in [self.k_slide, self.k_keylock, self.k_effects, self.k_level, *self.k_styles.values(), *self.k_fx.values()]:
             wdg.toggled.connect(self.settings_changed)
         self.sl_fx.valueChanged.connect(self.settings_changed)
         return box
@@ -586,6 +597,8 @@ class MainWindow(QMainWindow):
             transition_feel=self.c_feel.currentData(),
             effects=self.k_effects.isChecked(),
             drops_per_song=self.c_drops.currentData(),
+            max_drop_bars=self.c_droplen.currentData(),
+            level_match=self.k_level.isChecked(),
             stems=self.c_stems.currentData(),
             key_mode=self.c_key.currentData(),
             max_key_shift=self.s_keymax.value(),
@@ -596,6 +609,7 @@ class MainWindow(QMainWindow):
         self.s_bpm.setEnabled(self.c_tempo.currentData() == "fixed")
         self.c_slide.setEnabled(self.k_slide.isChecked())
         self.c_key.setEnabled(self.k_keylock.isChecked())
+        self.c_droplen.setEnabled(self.c_drops.currentData() == "one")
         classic = self.c_feel.currentData() == "classic"
         self.k_effects.setEnabled(not classic)
         fx_on = self.k_effects.isChecked() and not classic
@@ -848,7 +862,7 @@ class MainWindow(QMainWindow):
 
     def reset_settings(self):
         widgets = [self.c_order, self.c_tempo, self.s_bpm, self.k_slide, self.c_slide, self.s_stretch,
-                   self.k_keylock, self.c_key, self.s_keymax, self.c_feel, self.c_drops, self.c_stems,
+                   self.k_keylock, self.k_level, self.c_droplen, self.c_key, self.s_keymax, self.c_feel, self.c_drops, self.c_stems,
                    self.c_len, self.sl_fx, self.s_seed, self.k_effects, *self.k_styles.values(), *self.k_fx.values()]
         for w in widgets:
             w.blockSignals(True)
@@ -865,6 +879,8 @@ class MainWindow(QMainWindow):
         self.c_feel.setCurrentIndex(self.c_feel.findData(d.transition_feel))
         self.k_effects.setChecked(d.effects)
         self.c_drops.setCurrentIndex(self.c_drops.findData(d.drops_per_song))
+        self.c_droplen.setCurrentIndex(self.c_droplen.findData(d.max_drop_bars))
+        self.k_level.setChecked(d.level_match)
         self.c_stems.setCurrentIndex(self.c_stems.findData(d.stems))
         self.c_len.setCurrentIndex(self.c_len.findData(d.transition_bars))
         self.sl_fx.setValue(int(d.fx_chance * 100))

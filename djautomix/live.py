@@ -140,6 +140,7 @@ class ChunkStream:
         self.cache = AudioCache()
         self.fx_cache = {}
         self.tail = None                # previous chunk's crossfade tail
+        self.lim = dsp.Limiter()
         self.done = False
         self.error = None
         engine = plan.get("stems", "off")
@@ -168,7 +169,8 @@ class ChunkStream:
                     w = np.sin(np.linspace(0, np.pi / 2, XF))[:, None].astype(np.float32)
                     body[:XF] = body[:XF] * w + self.tail * np.cos(np.linspace(0, np.pi / 2, XF))[:, None]
                 self.tail = tail
-                pcm = (soft_limit(body) * 32767).astype("<i2").tobytes()
+                body = self.lim.process(body)
+                pcm = (body * 32767).astype("<i2").tobytes()
                 with self.lock:
                     self.q.append(pcm)
                     self.queued_s += len(body) / SR
