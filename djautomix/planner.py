@@ -19,6 +19,8 @@ STYLES = {
     "build_swap": "Build Swap",
     "bridge": "Breakdown Bridge",
     "echo_out": "Echo Out",
+    "stem_swap": "Stem Swap",
+    "build_blend": "Build Blend",
 }
 STYLE_HELP = {
     "blend": "B's intro rides over A's outro, bass swap on the phrase, B's drop lands as A leaves.",
@@ -26,7 +28,9 @@ STYLE_HELP = {
     "drop_to_drop": "A's last drop ends on the phrase and B's drop slams in immediately (back-to-back drops).",
     "build_swap": "A's build-up plays, but instead of A's drop, B's drop hits.",
     "bridge": "A's drop ends and filters away while B's breakdown/build takes over, then B drops.",
-    "echo_out": "A echoes out on the last beat and B starts fresh (works across any tempo).",
+    "echo_out": "A echoes out on the last beat while B's intro rises underneath (works across any tempo).",
+    "stem_swap": "Long phrase-by-phrase stem handover: B's drums, then bass, then vocals/music replace A's (needs stems).",
+    "build_blend": "After A's drop, B's intro/build blends over A's breakdown/build while A slowly fades; B's drop lands where A's next drop would be.",
 }
 FX = {
     "none": "None",
@@ -45,9 +49,25 @@ STYLE_FX = {
     "build_swap": ["none", "riser", "snare_roll", "stutter", "rewind", "brake", "gap"],
     "bridge": ["none", "echo"],
     "echo_out": ["echo"],
+    "stem_swap": ["none"],
+    "build_blend": ["none", "riser", "snare_roll"],
 }
-STYLE_WEIGHT = {"blend": 3.0, "double_drop": 1.3, "drop_to_drop": 1.5, "build_swap": 2.0,
-                "bridge": 1.5, "echo_out": 0.6}
+KEY_MODES = {
+    "off": "Off",
+    "shift": "Shift next song to a compatible key",
+    "glide_back": "Shift next song, then glide back to its real key",
+    "slide": "Slide current song into the next song's key",
+}
+FEELS = {"smooth": "Smooth (long blends)", "mixed": "Mixed", "energetic": "Energetic (cuts & drops)"}
+FEEL_WEIGHTS = {
+    "smooth": {"build_blend": 4.0, "blend": 4.0, "stem_swap": 4.0, "double_drop": 1.2, "bridge": 1.5,
+               "build_swap": 0.35, "drop_to_drop": 0.25, "echo_out": 0.15},
+    "mixed": {"build_blend": 3.0, "blend": 3.0, "stem_swap": 2.5, "double_drop": 1.3, "bridge": 1.5,
+              "build_swap": 2.0, "drop_to_drop": 1.5, "echo_out": 0.6},
+    "energetic": {"build_blend": 1.5, "blend": 1.0, "stem_swap": 1.2, "double_drop": 2.0, "bridge": 1.2,
+                  "build_swap": 3.0, "drop_to_drop": 3.0, "echo_out": 1.0},
+}
+STYLE_WEIGHT = FEEL_WEIGHTS["mixed"]
 BEATMATCH_STYLES = {"blend", "double_drop", "bridge"}
 HIGH = ("Drop", "Chorus")
 
@@ -61,10 +81,16 @@ class Settings:
     slide_bars: int = 16                # 0 = across the whole track
     max_stretch: float = 0.08           # max tempo change per track (fraction)
     keylock: bool = True
-    transition_bars: str = "auto"       # "auto" | "8" | "16" | "32"
+    transition_bars: str = "auto"       # "auto" | "16" | "32" | "64"
+    transition_feel: str = "smooth"     # "smooth" | "mixed" | "energetic"
+    stems: str = "dsp"                  # "off" | "dsp" | "demucs"
+    key_mode: str = "shift"             # "off" | "shift" | "glide_back" | "slide"
+    max_key_shift: int = 2              # semitones
+    drops_per_song: str = "one"         # "one" (next song's drop replaces the 2nd drop) | "all"
+    pre_roll_bars: int = 8              # incoming build under the outgoing track on cut styles
     styles: set = field(default_factory=lambda: set(STYLES))
     fx: set = field(default_factory=lambda: set(FX) - {"none"})
-    fx_chance: float = 0.6
+    fx_chance: float = 0.4
     seed: int = 7
     min_play_bars: int = 24
     target_db: float = -14.0
@@ -166,6 +192,25 @@ def section_before(tr, bar):
     return None
 
 
+def curve(t0, t1, v0, v1, shape="in", n=16):
+    """Envelope keypoints from v0 to v1. 'in' = equal-power fade in shape,
+    'out' = equal-power fade out, 'exp' = exponential (filters), 'lin'."""
+    if t1 <= t0:
+        return [(t0, v1)]
+    u = np.linspace(0, 1, n)
+    if shape == "in":
+        k = np.sin(u * np.pi / 2)
+    elif shape == "out":
+        k = 1 - np.cos(u * np.pi / 2)
+    else:
+        k = u
+    if shape == "exp" and v0 > 0 and v1 > 0:
+        vals = v0 * (v1 / v0) ** u
+    else:
+        vals = v0 + (v1 - v0) * k
+    return [(float(t0 + (t1 - t0) * a), float(v)) for a, v in zip(u, vals)]
+
+
 def round4(x):
     return int(4 * round(x / 4))
 
@@ -211,15 +256,18 @@ class Planner:
         L["play_to"] = L["track"]["duration"]
         L["env"]["vol"] += [(L["tmap"].nat_to_mix(L["play_to"]) - 3.0, 1.0),
                             (L["tmap"].nat_to_mix(L["play_to"]), 0.0)]
-        for p in plans:
+        aux = [ax for p in plans for ax in p.get("aux", [])]
+        for p in plans + aux:
             p["mix_end"] = float(p["tmap"].nat_to_mix(p["play_to"]))
             p["gain_db"] = float(np.clip(s.target_db - p["track"]["loudness_db"], -12, 12))
             p["mix_start_play"] = float(p["tmap"].nat_to_mix(p["play_from"]))
+        for ax in aux:
+            ax["gain_db"] = float(np.clip(s.target_db - ax["track"]["loudness_db"], -12, 12))
         total = max(p["mix_end"] for p in plans)
         for e in fx_events:
             total = max(total, e["mix_end"])
         return {"order": order, "tracks": plans, "transitions": transitions,
-                "fx": fx_events, "duration": float(total)}
+                "fx": fx_events, "duration": float(total), "stems": s.stems, "aux": aux}
 
     # ..................................................................
     def _new_plan(self, tr, mult, play_from, mix_start, speed):
@@ -227,7 +275,28 @@ class Planner:
         return {"track": tr, "mult": mult, "eff_bpm": tr["bpm"] * mult,
                 "play_from": float(play_from), "play_to": tr["duration"],
                 "speed_pts": [(play_from, speed)], "in_end": float(play_from),
-                "tmap": tm, "env": {"vol": [], "lo": [], "hi": []}, "filters": []}
+                "tmap": tm, "env": {"vol": [], "lo": [], "hi": [], "drums": [], "bass": [], "vocals": [], "music": []},
+                "filters": [], "pitch_pts": []}
+
+    @staticmethod
+    def semis_at(P, t):
+        pp = P.get("pitch_pts") or []
+        if not pp:
+            return 0.0
+        pp = sorted(pp)
+        return float(np.interp(t, [p[0] for p in pp], [p[1] for p in pp]))
+
+    def _best_shift(self, cam, target_cam):
+        """Smallest transpose (semitones) that makes `cam` harmonically compatible with target."""
+        m = self.s.max_key_shift
+        base = key_distance(cam, target_cam)
+        best = (base, 0)
+        for sh in range(-m, m + 1):
+            d = key_distance(shift_camelot(cam, sh), target_cam)
+            score = d + 0.3 * abs(sh)
+            if score < best[0] + 0.3 * abs(best[1]) - 1e-9 and d <= 1:
+                best = (d, sh)
+        return best[1] if base >= 2 else 0
 
     def _speed_now(self, P):
         return P["speed_pts"][-1][1]
@@ -237,7 +306,8 @@ class Planner:
         style = ov.get("style", "auto")
         if style == "auto" or style not in allowed:
             cands = [st for st in allowed if st in s.styles] or allowed
-            w = [STYLE_WEIGHT[st] * (0.35 if st == last_style else 1.0) for st in cands]
+            fw = FEEL_WEIGHTS.get(s.transition_feel, STYLE_WEIGHT)
+            w = [fw[st] * (0.35 if st == last_style else 1.0) for st in cands]
             style = self.rng.choices(cands, weights=w)[0]
         fx = ov.get("fx", "auto")
         options = STYLE_FX[style]
@@ -253,6 +323,18 @@ class Planner:
         self.fx_count[fx] = self.fx_count.get(fx, 0) + 1
         return style, fx
 
+    def _next_drop(self, A):
+        """The drop after the one currently playing (one-drop-per-song exit point)."""
+        a = A["track"]
+        entry = time_to_bar(a, A["in_end"])
+        hs = [h for h in highs(a) if h["end_bar"] > entry + 4]
+        if len(hs) < 2:
+            return None
+        nd = hs[1]
+        if nd["start_bar"] - entry < self.s.min_play_bars // 2:
+            return None
+        return nd
+
     def _valid_styles(self, A, B, beatmatched):
         a, b = A["track"], B
         entry = time_to_bar(a, A["in_end"])
@@ -260,14 +342,25 @@ class Planner:
         ah = [h for h in highs(a) if h["start_bar"] >= entry]
         bh = highs(b)
         ok = {"echo_out"}
+        nd = self._next_drop(A)
+        if beatmatched and nd is not None and bh and bh[0]["start_bar"] >= 8:
+            ok.add("build_blend")
+        if self.s.drops_per_song == "one" and "build_blend" in ok:
+            ok = {"build_blend"}
+            if not beatmatched:
+                ok = {"echo_out"}
+            return ok
         if beatmatched:
             ok.add("blend")
+            if self.s.stems != "off":
+                ok.add("stem_swap")
         if ah and bh:
             last = ah[-1]
-            if last["end_bar"] >= need:
+            runway = bh[0]["start_bar"] >= 4   # B has a build/intro to fade in before its drop
+            if last["end_bar"] >= need and runway:
                 ok.add("drop_to_drop")
             prev = section_before(a, last["start_bar"])
-            if prev and prev["label"] in ("Build", "Breakdown") and last["start_bar"] >= need:
+            if prev and prev["label"] in ("Build", "Breakdown") and last["start_bar"] >= need and runway:
                 ok.add("build_swap")
                 if beatmatched and key_distance(a["camelot"], b["camelot"]) <= 1 and bh[0]["start_bar"] >= 4:
                     ok.add("double_drop")
@@ -310,6 +403,8 @@ class Planner:
         style, fx = self._choose(A, B, allowed, ov, last_style)
 
         geo = self._geometry(style, fx, A, B, T)
+        if geo.get("roll") and beatmatched and not geo["pre"]:
+            geo["pre"] = int(geo["roll"])
         a_anchor, b_anchor, pre, post = geo["a_anchor"], geo["b_anchor"], geo["pre"], geo["post"]
         tA = bar_time(a, a_anchor)
         tB = bar_time(B, b_anchor)
@@ -347,10 +442,27 @@ class Planner:
         beat = mixbar / 4
 
         # --- B placement
-        b_from = max(0.0, tB - pre * mixbar * sB)
+        loop = geo.get("loop")
+        if loop:
+            b_from = bar_time(B, 0)
+        else:
+            b_from = max(0.0, tB - pre * mixbar * sB)
         b_mix_start = Tm - (tB - b_from) / sB
         bplan = self._new_plan(B, mB, b_from, b_mix_start, sB)
         bplan["eff_bpm"] = B["bpm"] * mB
+        bplan["aux"] = []
+        if loop:
+            lb, reps = loop
+            l0, l1 = bar_time(B, 0), bar_time(B, lb)
+            ldur = (l1 - l0) / sB
+            for j in range(reps):
+                ms = b_mix_start - (reps - j) * ldur
+                ax = self._new_plan(B, mB, l0, ms, sB)
+                ax["play_to"] = l1
+                ax["env"] = bplan["env"]          # same mix-time automation as B
+                ax["filters"] = bplan["filters"]
+                ax["is_loop"] = True
+                bplan["aux"].append(ax)
 
         # --- A end
         a_end_nat = tA + post * mixbar * s_out
@@ -360,23 +472,70 @@ class Planner:
         evs = []
         Ae, Be = A["env"], bplan["env"]
 
+        stems = s.stems != "off"
         if style == "blend":
-            sw = geo["swap"]
-            Ts = Tm - sw * mixbar
-            Ae["hi"] += [(Ts, 1.0), (Tm, 0.0)]
-            Ae["lo"] += [(Ts - beat * 0.25, 1.0), (Ts + beat * 0.25, 0.0)]
-            Be["hi"] += [(T0, 0.0), (T0 + (Ts - T0) * 0.5, 0.75), (Ts, 1.0)]
-            Be["lo"] += [(Ts - beat * 0.25, 0.0), (Ts + beat * 0.25, 1.0)]
+            Ts = Tm - geo["swap"] * mixbar
+            Be["hi"] += curve(T0, Ts, 0.0, 1.0, "in")
+            Be["lo"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
+            Ae["lo"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
+            Ae["hi"] += curve(Ts, Tm, 1.0, 0.0, "out")
+        elif style == "build_blend":
+            Ts = Tm - geo["swap"] * mixbar
+            if stems:
+                Ae["drums"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
+                Ae["bass"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
+                Ae["vocals"] += curve(T0, Ts, 1.0, 0.0, "out")
+                Ae["music"] += curve(T0, Tm, 1.0, 0.0, "out")
+                Be["music"] += curve(T0, Ts, 0.0, 1.0, "in")
+                Be["drums"] += curve(T0, Ts, 0.0, 0.4, "in") + [(Ts + beat * 0.5, 1.0)]
+                Be["bass"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
+                Be["vocals"] += [(Ts, 0.0)] + curve(Ts, Tm, 0.0, 1.0, "in")[1:]
+            else:
+                Ae["hi"] += curve(T0, Tm, 1.0, 0.0, "out")
+                Ae["lo"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
+                Be["hi"] += curve(T0, Ts, 0.0, 1.0, "in")
+                Be["lo"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
+        elif style == "stem_swap":
+            # phrase-by-phrase handover: drums -> bass -> vocals -> music
+            q = max(1, (pre // 4) // 4 * 4) if pre >= 16 else max(1, pre // 4)
+            S1, S2, S3 = T0 + q * mixbar, T0 + 2 * q * mixbar, T0 + 3 * q * mixbar
+            Be["music"] += curve(T0, S3, 0.0, 1.0, "in")
+            Be["drums"] += curve(T0, S1, 0.0, 0.35, "in") + [(S1 + beat * 0.5, 1.0)]
+            Ae["drums"] += [(S1 - beat * 0.5, 1.0), (S1 + beat * 0.5, 0.0)]
+            Be["bass"] += [(S2 - beat * 0.5, 0.0), (S2 + beat * 0.5, 1.0)]
+            Ae["bass"] += [(S2 - beat * 0.5, 1.0), (S2 + beat * 0.5, 0.0)]
+            Ae["vocals"] += curve(S2, S3, 1.0, 0.0, "out")
+            Be["vocals"] += [(S3, 0.0)] + curve(S3, Tm, 0.0, 1.0, "in")[1:]
+            Ae["music"] += curve(S3, Tm, 1.0, 0.0, "out")
         elif style == "double_drop":
-            Ae["lo"] += [(Tm - beat * 0.25, 1.0), (Tm, 0.0)]
-            Ae["hi"] += [(Tm, 1.0), (T1, 0.0)]
-            Be["hi"] += [(T0, 0.0), (Tm - mixbar, 0.8), (Tm, 1.0)]
-            Be["lo"] += [(Tm - 0.02, 0.0), (Tm, 1.0)]
+            if stems:
+                Be["drums"] += curve(T0, Tm, 0.0, 0.5, "in") + [(Tm, 1.0)]
+                Be["bass"] += [(Tm - 0.03, 0.0), (Tm, 1.0)]
+                Be["music"] += curve(T0, Tm, 0.0, 1.0, "in")
+                Be["vocals"] += [(Tm, 0.0)] + curve(Tm, T1, 0.0, 1.0, "in")[1:]
+                Ae["drums"] += [(Tm - 0.03, 1.0), (Tm, 0.0)]
+                Ae["bass"] += [(Tm - 0.03, 1.0), (Tm, 0.0)]
+                Ae["vocals"] += [(Tm - beat, 1.0), (Tm, 0.0)]
+                Ae["music"] += curve(Tm, T1, 1.0, 0.0, "out")
+            else:
+                Ae["lo"] += [(Tm - beat * 0.25, 1.0), (Tm, 0.0)]
+                Ae["hi"] += curve(Tm, T1, 1.0, 0.0, "out")
+                Be["hi"] += curve(T0, Tm, 0.0, 1.0, "in")
+                Be["lo"] += [(Tm - 0.02, 0.0), (Tm, 1.0)]
         elif style == "bridge" and fx != "echo":
-            A["filters"].append({"kind": "lp", "points": [(Tm, 18000.0), (T1, 220.0)]})
-            Ae["vol"] += [(Tm, 1.0), (T1, 0.0)]
-            Be["hi"] += [(Tm, 0.25), (Tm + 2 * mixbar, 1.0)]
-            Be["lo"] += [(Tm, 0.0), (T1, 1.0)]
+            A["filters"].append({"kind": "lp", "points": curve(Tm, T1, 18000.0, 250.0, "exp")})
+            Ae["vol"] += curve(Tm, T1, 1.0, 0.0, "out")
+            Be["hi"] += curve(Tm, Tm + 4 * mixbar, 0.2, 1.0, "in")
+            Be["lo"] += curve(Tm, T1, 0.0, 1.0, "in")
+        elif style in ("drop_to_drop", "build_swap", "echo_out") and pre > 0:
+            # pre-roll: B's build/intro rises underneath, high-passed, then B lands on the anchor
+            Be["vol"] += curve(T0, Tm, 0.0, 0.85, "in") + [(Tm, 1.0)]
+            Be["lo"] += [(Tm - 0.03, 0.0), (Tm, 1.0)]
+            bplan["filters"].append({"kind": "hp", "points": curve(T0, Tm - 0.05, 2500.0, 120.0, "exp") + [(Tm, 20.0)]})
+            Ae["vol"] += curve(Tm - min(pre, 4) * mixbar, Tm, 1.0, 0.75, "lin")
+            if fx == "gap":
+                Be["vol"] += [(Tm - beat - 0.02, 0.85), (Tm - beat, 0.0), (Tm - 0.01, 0.0)]
+                Be["vol"].sort()
 
         # --- FX
         a_cut_mix = None
@@ -417,6 +576,30 @@ class Planner:
             e["owner"] = A["track"]["path"]
 
         a_mix_end = float(A["tmap"].nat_to_mix(A["play_to"]))
+        key_note = ""
+        if s.key_mode != "off" and s.keylock:
+            a_semis = self.semis_at(A, Tm)
+            a_key = shift_camelot(a["camelot"], a_semis)
+            b_start_mix = min([b_mix_start] + [ax["mix_start"] for ax in bplan.get("aux", []) if "mix_start" in ax]
+                              + [float(ax["tmap"].mix_start) for ax in bplan.get("aux", [])])
+            if s.key_mode == "slide":
+                tgt = self._best_shift(a["camelot"], B["camelot"])
+                if tgt != round(a_semis):
+                    g0 = max(float(A["tmap"].nat_to_mix(A["in_end"])), T0 - 16 * mixbar)
+                    A["pitch_pts"] += [(g0, a_semis), (max(g0 + mixbar, T0), float(tgt))]
+                    key_note = f"A slides {tgt - a_semis:+.0f} st into {B['camelot']}"
+            else:
+                sh = self._best_shift(B["camelot"], a_key)
+                if sh:
+                    bplan["pitch_pts"] = [(b_start_mix - 1.0, float(sh))]
+                    newk = shift_camelot(B["camelot"], sh)
+                    key_note = f"B {sh:+d} st ({B['camelot']}→{newk})"
+                    if s.key_mode == "glide_back":
+                        ge = max(a_mix_end, Tm, T1)
+                        bplan["pitch_pts"] += [(ge, float(sh)), (ge + 16 * mixbar, 0.0)]
+                        key_note += ", glides back"
+            for ax in bplan.get("aux", []):
+                ax["pitch_pts"] = bplan["pitch_pts"]
         bplan["in_end"] = float(bplan["tmap"].mix_to_nat(max(a_mix_end, Tm)))
 
         desc = STYLES[style] + (f" + {FX[fx]}" if fx != "none" else "")
@@ -425,6 +608,7 @@ class Planner:
               "tempo": round(T, 2), "slide": bool(slide and abs(s_out - s_in) > 1e-9),
               "mix_anchor": Tm, "mix_start": min(T0, Tm - geo.get("fx_bars", 0) * mixbar),
               "mix_end": max(T1, a_mix_end, Tm), "a_bar": a_anchor, "b_bar": b_anchor,
+              "loop": loop, "key_note": key_note,
               "allowed_styles": allowed, "allowed_fx": STYLE_FX[style]}
         return tr, bplan, evs
 
@@ -440,19 +624,53 @@ class Planner:
         bh = highs(B)
         g = {"pre": 0, "post": 0}
 
-        if style == "blend":
+        if style == "build_blend":
+            nd = self._next_drop(A)
+            a_anchor = nd["start_bar"]
+            b_anchor = bh[0]["start_bar"]
+            # A's breakdown+build length before its next drop
+            prev_high = [h for h in highs(a) if h["end_bar"] <= a_anchor]
+            R = a_anchor - (prev_high[-1]["end_bar"] if prev_high else entry)
+            want = max(R, 16)
+            min_bars = 4 * math.ceil(28.0 / (240.0 / T) / 4)
+            target = int(min(max(want, min_bars), 32 if T < 150 else 48))
+            target = min(target, a_anchor - entry - 4)
+            pre = max(4, min(b_anchor, target))
+            loop = None
+            if target - pre >= 4 and b_anchor >= 4:
+                # DJ trick: loop B's first bars to stretch the blend
+                lb = 8 if b_anchor >= 8 else 4
+                reps = int(math.ceil((target - pre) / lb))
+                loop = (lb, reps)
+                pre = b_anchor + lb * reps
+            pre = 4 * (pre // 4) if pre >= 8 else pre
+            g.update(a_anchor=a_anchor, b_anchor=b_anchor, pre=pre, swap=max(4, round4(pre / 2)), loop=loop)
+            if fx in ("riser", "snare_roll"):
+                g["fx_bars"] = min(8, pre)
+            return g
+        if style in ("blend", "stem_swap"):
+            intro = B["intro_bars"]
             if s.transition_bars == "auto":
-                L = int(np.clip(round4(B["intro_bars"]) if B["intro_bars"] >= 4 else 16, 8, 32))
+                L = int(np.clip(round4(intro), 16, 32)) if intro >= 4 else 24
+                if style == "stem_swap":
+                    L = max(L, 24)
+                # at least ~30 s of overlap at any tempo (DnB bars are short)
+                L = int(min(64, max(L, 4 * math.ceil(30.0 / (240.0 / T) / 4))))
             else:
                 L = int(s.transition_bars)
-            b_anchor = B["intro_bars"] if B["intro_bars"] >= 8 else max(B["intro_bars"], min(L, 16))
-            pre = min(L, b_anchor)
-            a_anchor = min(a["outro_start_bar"] + pre, a["nbars"])
-            if a_anchor - pre < need:
-                a_anchor = a["nbars"]
-            pre = max(4, min(pre, a_anchor - entry - 4))
-            b_anchor = max(b_anchor, pre)
-            swap = max(2, round4(pre / 2)) if pre >= 8 else max(1, pre // 2)
+            # B enters at bar 0 (or later if its intro is longer than the blend)
+            b_anchor = max(intro, L)
+            pre = L
+            a_anchor = min(a["outro_start_bar"] + max(0, pre - 8), a["nbars"])
+            a_anchor = max(a_anchor, min(a["nbars"], need + pre))
+            pre = max(8, min(pre, a_anchor - entry - 4, b_anchor))
+            pre = 4 * (pre // 4)
+            # bass swap where B's drop arrives if that's inside the blend, else midway
+            drop_at = pre - (b_anchor - intro)
+            if 0.25 * pre <= drop_at <= 0.8 * pre and style == "blend":
+                swap = pre - drop_at
+            else:
+                swap = max(4, round4(pre / 2))
             g.update(a_anchor=a_anchor, b_anchor=b_anchor, pre=pre, swap=swap)
         elif style == "double_drop":
             last = ah[-1]
@@ -462,19 +680,19 @@ class Planner:
             pre = min(prevA["end_bar"] - prevA["start_bar"] if prevA else 8, b_anchor, 16)
             pre = max(4, round4(pre))
             post = min(last["end_bar"] - last["start_bar"], 16)
-            g.update(a_anchor=a_anchor, b_anchor=b_anchor, pre=pre, post=max(4, post))
+            g.update(a_anchor=a_anchor, b_anchor=b_anchor, pre=max(pre, min(16, b_anchor)), post=max(8, post))
             if fx in ("riser", "snare_roll"):
                 g["fx_bars"] = min(8, pre)
         elif style == "drop_to_drop":
             a_anchor = ah[-1]["end_bar"]
             b_anchor = bh[0]["start_bar"]
-            g.update(a_anchor=a_anchor, b_anchor=b_anchor)
+            g.update(a_anchor=a_anchor, b_anchor=b_anchor, roll=min(s.pre_roll_bars, b_anchor))
         elif style == "build_swap":
             last = ah[-1]
             a_anchor = last["start_bar"]
             b_anchor = bh[0]["start_bar"]
             prevA = section_before(a, a_anchor)
-            g.update(a_anchor=a_anchor, b_anchor=b_anchor)
+            g.update(a_anchor=a_anchor, b_anchor=b_anchor, roll=min(s.pre_roll_bars, b_anchor))
             g["build_bars"] = prevA["end_bar"] - prevA["start_bar"] if prevA else 8
         elif style == "bridge":
             a_anchor = ah[-1]["end_bar"]
@@ -482,11 +700,12 @@ class Planner:
             prevB = section_before(B, fd)
             bstart = prevB["start_bar"] if prevB else max(0, fd - 8)
             b_anchor = max(0, min(bstart, fd - 8))
-            g.update(a_anchor=a_anchor, b_anchor=b_anchor, post=0 if fx == "echo" else 4)
+            g.update(a_anchor=a_anchor, b_anchor=b_anchor, post=0 if fx == "echo" else 8)
         else:  # echo_out
             entry_ok = a["outro_start_bar"] - entry >= s.min_play_bars
             a_anchor = a["outro_start_bar"] if entry_ok else a["nbars"]
-            g.update(a_anchor=a_anchor, b_anchor=0)
+            b0 = min(B["intro_bars"], 8) if B["intro_bars"] >= 4 else 0
+            g.update(a_anchor=a_anchor, b_anchor=b0, roll=b0)
 
         if fx in ("riser", "snare_roll") and "fx_bars" not in g:
             g["fx_bars"] = int(min(8, g.get("build_bars", 8)))

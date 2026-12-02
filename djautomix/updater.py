@@ -41,12 +41,24 @@ def _open(url, timeout=20):
         return urllib.request.urlopen(req, timeout=timeout, context=ctx)
 
 
+def flavor():
+    """'ai' for the build that bundles Demucs, else 'standard'."""
+    try:
+        with open(os.path.join(app_dir(), "flavor.txt"), encoding="utf-8") as f:
+            return f.read().strip() or "standard"
+    except OSError:
+        from .stems import demucs_available
+        return "ai" if demucs_available() else "standard"
+
+
 def check():
     """Returns dict(available, latest, current, url, asset_url, notes)."""
     with _open(API) as r:
         data = json.load(r)
     latest = data.get("tag_name", "0")
-    asset = next((a for a in data.get("assets", []) if a["name"].lower().endswith("windows.zip")), None)
+    names = [a for a in data.get("assets", []) if a["name"].lower().endswith("windows.zip")]
+    want_ai = flavor() == "ai"
+    asset = next((a for a in names if a["name"].lower().endswith("-ai-windows.zip") == want_ai), None)
     return {"available": _ver(latest) > _ver(__version__), "latest": latest, "current": __version__,
             "url": data.get("html_url"), "asset_url": asset["browser_download_url"] if asset else None,
             "asset_size": asset["size"] if asset else 0, "notes": data.get("body") or ""}

@@ -13,9 +13,19 @@ def selftest(folder, out):
     tracks = [analyze(f) for f in files]
     for t in tracks:
         print(t["title"], t["bpm"], t["camelot"], [s["label"] for s in t["sections"]], flush=True)
-    plan = build_plan(tracks, Settings(fx_chance=1.0))
+    engine = os.environ.get("DJAUTOMIX_STEMS", "dsp")
+    if engine == "demucs":
+        # prove the AI engine really runs (it falls back silently during renders)
+        import numpy as np
+        from djautomix import stems
+        from djautomix.renderer import load_stereo
+        x = load_stereo(files[0])[: 44100 * 8]
+        st = stems._separate_demucs(x)
+        assert set(st) >= {"drums", "bass", "vocals", "music"}, st.keys()
+        print("demucs OK", {k: float(np.abs(v).mean()) for k, v in st.items()}, flush=True)
+    plan = build_plan(tracks, Settings(fx_chance=1.0, stems=engine))
     for t in plan["transitions"]:
-        print("->", t["label"], flush=True)
+        print("->", t["label"], t.get("key_note", ""), flush=True)
     render(plan, out)
     print("SELFTEST OK", os.path.getsize(out), flush=True)
 

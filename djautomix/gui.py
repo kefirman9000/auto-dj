@@ -12,13 +12,14 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QPushButton, QLabel, QComboBox, QCheckBox, QDoubleSpinBox, QSpinBox, QGroupBox, QFormLayout,
     QSlider, QProgressBar, QFileDialog, QMessageBox, QSplitter, QScrollArea, QHeaderView,
-    QAbstractItemView, QGridLayout, QSizePolicy, QToolButton,
+    QAbstractItemView, QGridLayout, QSizePolicy, QToolButton, QMenu, QDialog,
 )
 
 from . import __version__, APP_NAME
 from .analysis import analyze_cached
-from .planner import Settings, STYLES, STYLE_HELP, FX, build_plan
-from . import renderer, updater
+from .planner import Settings, STYLES, STYLE_HELP, FX, FEELS, KEY_MODES, build_plan
+from . import renderer, updater, stems as stem_mod
+from . import analysis as an
 
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".aiff", ".aif", ".opus", ".wma"}
 SECTION_COLORS = {
@@ -246,6 +247,16 @@ class Timeline(QWidget):
                        f"{i + 1}. {tr['title']}  ·  {tr['bpm']:.0f}→{P['eff_bpm'] * P['speed_pts'][-1][1]:.1f} BPM · {tr['camelot']}")
             p.setPen(QPen(QColor("#4b5563"), 1))
             p.drawRect(QRectF(x0, y0, x1 - x0, h))
+        # intro loops (drawn in the lane of the track they belong to)
+        lane_of = {P["track"]["path"]: i % 2 for i, P in enumerate(plan["tracks"])}
+        for ax in plan.get("aux", []):
+            lane = lane_of.get(ax["track"]["path"], 0)
+            y0 = self.TOP + lane * self.LANE_H + 4
+            x0, x1 = self.x(ax["mix_start_play"]), self.x(ax["mix_end"])
+            p.fillRect(QRectF(x0, y0, x1 - x0, self.LANE_H - 8), QColor(59, 130, 246, 90))
+            p.setPen(QPen(QColor("#93c5fd"), 1, Qt.DotLine))
+            p.drawRect(QRectF(x0, y0, x1 - x0, self.LANE_H - 8))
+            p.drawText(QRectF(x0 + 3, y0 + 2, x1 - x0, 14), Qt.AlignLeft, "↻ loop")
         # fx lane
         fy = self.TOP + 2 * self.LANE_H + 4
         for e in plan["fx"]:
@@ -299,7 +310,16 @@ class MainWindow(QMainWindow):
         self.btn_add.clicked.connect(self.add_dialog)
         self.btn_update = QPushButton("⟳ Check for Updates")
         self.btn_update.clicked.connect(lambda: self.check_updates(False))
+        self.btn_reset = QPushButton("↺ Reset")
+        rm = QMenu(self)
+        rm.addAction("Reset settings to defaults", self.reset_settings)
+        rm.addAction("Clear per-transition overrides", self.reset_overrides)
+        rm.addAction("Clear all my section / drop corrections", self.reset_edits)
+        rm.addSeparator()
+        rm.addAction("Reset everything", lambda: (self.reset_settings(), self.reset_overrides(), self.reset_edits()))
+        self.btn_reset.setMenu(rm)
         top.addWidget(self.btn_add)
+        top.addWidget(self.btn_reset)
         top.addWidget(self.btn_update)
         lay.addLayout(top)
 
@@ -319,14 +339,22 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.doubleClicked.connect(lambda _i: self.edit_selected())
+        self.table.setToolTip("Double-click a song to fix its beat grid, sections or drop")
         left.addWidget(self.table, 1)
         tb = QHBoxLayout()
         for text, fn in (("▲ Up", lambda: self.move(-1)), ("▼ Down", lambda: self.move(1)),
-                         ("Remove", self.remove_selected), ("Clear", self.clear_all)):
+                         ("Remove", self.remove_selected), ("Clear", self.clear_all),
+                         ("✎ Edit sections / drop…", self.edit_selected)):
             b = QPushButton(text)
             b.clicked.connect(fn)
             tb.addWidget(b)
         tb.addStretch()
+        self.btn_review = QPushButton("⚠ Review drops")
+        self.btn_review.setStyleSheet("QPushButton { background:#78350f; border-color:#b45309; }")
+        self.btn_review.clicked.connect(self.review_drops)
+        self.btn_review.hide()
+        tb.addWidget(self.btn_review)
         left.addLayout(tb)
         lw = QWidget()
         lw.setLayout(left)
@@ -422,6 +450,14 @@ class MainWindow(QMainWindow):
         self.s_stretch.setSuffix(" %")
         self.k_keylock = QCheckBox("Keylock (keep pitch when tempo changes)")
         self.k_keylock.setChecked(True)
+        self.c_key = QComboBox()
+        for k, v in KEY_MODES.items():
+            self.c_key.addItem(v, k)
+        self.c_key.setCurrentIndex(self.c_key.findData("shift"))
+        self.s_keymax = QSpinBox()
+        self.s_keymax.setRange(1, 4)
+        self.s_keymax.setValue(2)
+        self.s_keymax.setSuffix(" semitones max")
         f1.addRow("Track order", self.c_order)
         f1.addRow("Tempo", self.c_tempo)
         f1.addRow("Fixed BPM", self.s_bpm)
@@ -429,9 +465,31 @@ class MainWindow(QMainWindow):
         f1.addRow("Slide", self.c_slide)
         f1.addRow("Max tempo change", self.s_stretch)
         f1.addRow(self.k_keylock)
+        f1.addRow("Key matching", self.c_key)
+        f1.addRow("", self.s_keymax)
 
-        gb2 = QGroupBox("Mix styles (auto picks from these)")
+        gb2 = QGroupBox("Transitions")
         v2 = QVBoxLayout(gb2)
+        ff = QFormLayout()
+        self.c_feel = QComboBox()
+        for k, v in FEELS.items():
+            self.c_feel.addItem(v, k)
+        self.c_drops = QComboBox()
+        self.c_drops.addItem("One drop per song (next drop = next song)", "one")
+        self.c_drops.addItem("Play every drop", "all")
+        self.c_stems = QComboBox()
+        for k in ("off", "dsp", "demucs"):
+            self.c_stems.addItem(stem_mod.ENGINE_LABELS[k], k)
+        if not stem_mod.demucs_available():
+            it = self.c_stems.model().item(2)
+            it.setEnabled(False)
+            it.setToolTip("Needs the AI build of DJ AutoMix")
+        self.c_stems.setCurrentIndex(1)
+        ff.addRow("Feel", self.c_feel)
+        ff.addRow("Drops", self.c_drops)
+        ff.addRow("Stems", self.c_stems)
+        v2.addLayout(ff)
+        v2.addWidget(QLabel("<span style='color:#7b8494'>Mix styles auto picks from:</span>"))
         self.k_styles = {}
         for k, name in STYLES.items():
             cb = QCheckBox(name)
@@ -442,7 +500,7 @@ class MainWindow(QMainWindow):
         h = QHBoxLayout()
         h.addWidget(QLabel("Blend length"))
         self.c_len = QComboBox()
-        for lbl, v in (("Auto (from intros)", "auto"), ("8 bars", "8"), ("16 bars", "16"), ("32 bars", "32")):
+        for lbl, v in (("Auto (from intros, ≥30 s)", "auto"), ("16 bars", "16"), ("32 bars", "32"), ("64 bars", "64")):
             self.c_len.addItem(lbl, v)
         h.addWidget(self.c_len)
         v2.addLayout(h)
@@ -459,7 +517,7 @@ class MainWindow(QMainWindow):
         v3.addWidget(QLabel("How often"), r, 0)
         self.sl_fx = QSlider(Qt.Horizontal)
         self.sl_fx.setRange(0, 100)
-        self.sl_fx.setValue(60)
+        self.sl_fx.setValue(40)
         v3.addWidget(self.sl_fx, r, 1)
         v3.addWidget(QLabel("Variation seed"), r + 1, 0)
         sh = QHBoxLayout()
@@ -479,9 +537,10 @@ class MainWindow(QMainWindow):
         g.addWidget(gb2, 0, 1)
         g.addWidget(gb3, 1, 1)
 
-        for wdg in [self.c_order, self.c_tempo, self.c_slide, self.c_len]:
+        for wdg in [self.c_order, self.c_tempo, self.c_slide, self.c_len, self.c_key, self.c_feel,
+                    self.c_drops, self.c_stems]:
             wdg.currentIndexChanged.connect(self.settings_changed)
-        for wdg in [self.s_bpm, self.s_stretch, self.s_seed]:
+        for wdg in [self.s_bpm, self.s_stretch, self.s_seed, self.s_keymax]:
             wdg.valueChanged.connect(self.settings_changed)
         for wdg in [self.k_slide, self.k_keylock, *self.k_styles.values(), *self.k_fx.values()]:
             wdg.toggled.connect(self.settings_changed)
@@ -502,12 +561,19 @@ class MainWindow(QMainWindow):
             fx={k for k, cb in self.k_fx.items() if cb.isChecked()},
             fx_chance=self.sl_fx.value() / 100.0,
             seed=self.s_seed.value(),
+            transition_feel=self.c_feel.currentData(),
+            drops_per_song=self.c_drops.currentData(),
+            stems=self.c_stems.currentData(),
+            key_mode=self.c_key.currentData(),
+            max_key_shift=self.s_keymax.value(),
             overrides=dict(self.overrides),
         )
 
     def settings_changed(self, *_):
         self.s_bpm.setEnabled(self.c_tempo.currentData() == "fixed")
         self.c_slide.setEnabled(self.k_slide.isChecked())
+        self.c_key.setEnabled(self.k_keylock.isChecked())
+        self.s_keymax.setEnabled(self.k_keylock.isChecked() and self.c_key.currentData() != "off")
         self._replan_timer.start()
 
     # ------------------------------------------------------------ drag & drop
@@ -589,14 +655,28 @@ class MainWindow(QMainWindow):
             secs = ""
             if a:
                 secs = " › ".join(f"{s['label']}({s['end_bar'] - s['start_bar']})" for s in a["sections"])
+            status = it["status"]
+            if a and status == "Ready":
+                if a.get("drop_uncertain"):
+                    status = "⚠ Check drop"
+                elif a.get("drop_approved"):
+                    status = "✓ Drop approved"
+                elif a.get("edited"):
+                    status = "✎ Edited"
             vals = [str(pos.get(it["path"], "")), a["title"] if a else os.path.basename(it["path"]),
                     f"{a['bpm']:.1f}" if a else "", f"{a['camelot']} ({a['key']})" if a else "",
-                    f"{a['avg_energy'] * 10:.1f}" if a else "", fmt(a["duration"]) if a else "", secs, it["status"]]
+                    f"{a['avg_energy'] * 10:.1f}" if a else "", fmt(a["duration"]) if a else "", secs, status]
             for c, v in enumerate(vals):
                 item = QTableWidgetItem(v)
                 if c == 6:
                     item.setToolTip(secs)
+                if c == 7 and status.startswith("⚠"):
+                    item.setForeground(QColor("#f59e0b"))
+                    item.setToolTip("Not sure where the drop is - double-click to approve or pick it")
                 self.table.setItem(r, c, item)
+        n_unsure = sum(1 for it in self.items if it["analysis"] and it["analysis"].get("drop_uncertain"))
+        self.btn_review.setText(f"⚠ Review drops ({n_unsure})")
+        self.btn_review.setVisible(n_unsure > 0)
         self.table.resizeColumnsToContents()
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
 
@@ -625,6 +705,80 @@ class MainWindow(QMainWindow):
         self.refresh_table()
         self.timeline.set_plan(None)
         self.ttable.setRowCount(0)
+
+    # ------------------------------------------------------------ editing / review / reset
+    def edit_selected(self):
+        r = self.table.currentRow()
+        if r < 0 or r >= len(self.items) or not self.items[r]["analysis"]:
+            QMessageBox.information(self, APP_NAME, "Select an analyzed song first.")
+            return
+        self._open_editor(self.items[r]["path"])
+
+    def _open_editor(self, path, review=None):
+        from .editor import TrackEditor
+        self.stop_play()
+        dlg = TrackEditor(path, self, review=review)
+        dlg.saved.connect(self._edited)
+        return dlg.exec()
+
+    def _edited(self, path, res):
+        it = self._item(path)
+        if it:
+            it["analysis"] = res
+        self.refresh_table()
+        self._replan_timer.start()
+
+    def review_drops(self):
+        todo = [it["path"] for it in self.items if it["analysis"] and it["analysis"].get("drop_uncertain")]
+        for k, p in enumerate(todo):
+            res = self._open_editor(p, review=(k + 1, len(todo)))
+            if res == QDialog.Rejected:
+                break
+
+    def reset_settings(self):
+        widgets = [self.c_order, self.c_tempo, self.s_bpm, self.k_slide, self.c_slide, self.s_stretch,
+                   self.k_keylock, self.c_key, self.s_keymax, self.c_feel, self.c_drops, self.c_stems,
+                   self.c_len, self.sl_fx, self.s_seed, *self.k_styles.values(), *self.k_fx.values()]
+        for w in widgets:
+            w.blockSignals(True)
+        d = Settings()
+        self.c_order.setCurrentIndex(self.c_order.findData(d.order_mode))
+        self.c_tempo.setCurrentIndex(self.c_tempo.findData(d.tempo_mode))
+        self.s_bpm.setValue(d.fixed_bpm)
+        self.k_slide.setChecked(d.slide)
+        self.c_slide.setCurrentIndex(self.c_slide.findData(d.slide_bars))
+        self.s_stretch.setValue(int(round(d.max_stretch * 100)))
+        self.k_keylock.setChecked(d.keylock)
+        self.c_key.setCurrentIndex(self.c_key.findData(d.key_mode))
+        self.s_keymax.setValue(d.max_key_shift)
+        self.c_feel.setCurrentIndex(self.c_feel.findData(d.transition_feel))
+        self.c_drops.setCurrentIndex(self.c_drops.findData(d.drops_per_song))
+        self.c_stems.setCurrentIndex(self.c_stems.findData(d.stems))
+        self.c_len.setCurrentIndex(self.c_len.findData(d.transition_bars))
+        self.sl_fx.setValue(int(d.fx_chance * 100))
+        self.s_seed.setValue(d.seed)
+        for cb in [*self.k_styles.values(), *self.k_fx.values()]:
+            cb.setChecked(True)
+        for w in widgets:
+            w.blockSignals(False)
+        self.settings_changed()
+        self.status.setText("Settings reset to defaults.")
+
+    def reset_overrides(self):
+        self.overrides = {}
+        self._replan_timer.start()
+        self.status.setText("Per-transition overrides cleared.")
+
+    def reset_edits(self):
+        if QMessageBox.question(self, APP_NAME, "Remove all your saved beat-grid, section and drop corrections?") != QMessageBox.Yes:
+            return
+        an.clear_edits(None)
+        for it in self.items:
+            if it["analysis"]:
+                it["analysis"] = an.analyze_cached(it["path"])
+        self.refresh_table()
+        self._replan_timer.start()
+        self.status.setText("All corrections cleared.")
 
     # ------------------------------------------------------------ planning
     def replan(self):
@@ -675,7 +829,11 @@ class MainWindow(QMainWindow):
             self.ttable.setCellWidget(r, 3, cf)
             self.ttable.setItem(r, 4, QTableWidgetItem(f"{t['tempo']:.1f}" + (" (slide)" if t["slide"] else "")))
             note = "beatmatched" if t["beatmatched"] else "tempo jump (not beatmatched)"
-            note += f" · A bar {t['a_bar']} → B bar {t['b_bar']}"
+            note += f" · A bar {t['a_bar'] + 1} → B bar {t['b_bar'] + 1}"
+            if t.get("loop"):
+                note += f" · intro looped {t['loop'][1]}×{t['loop'][0]} bars"
+            if t.get("key_note"):
+                note += f" · key: {t['key_note']}"
             self.ttable.setItem(r, 5, QTableWidgetItem(note))
         self.ttable.resizeColumnsToContents()
         self.ttable.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)

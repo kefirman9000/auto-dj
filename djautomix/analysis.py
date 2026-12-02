@@ -35,22 +35,245 @@ def _cache_path(path):
     return os.path.join(CACHE_DIR, hashlib.sha1(key.encode()).hexdigest() + ".json")
 
 
-def analyze_cached(path, use_cache=True):
+def analyze_cached(path, use_cache=True, with_edits=True):
+    """Analysis (cached) with the user's saved corrections applied."""
     cp = _cache_path(path)
+    res = None
     if use_cache and os.path.exists(cp):
         try:
             with open(cp, "r", encoding="utf-8") as f:
-                return json.load(f)
+                res = json.load(f)
+        except Exception:
+            res = None
+    if res is None:
+        res = analyze(path)
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(cp, "w", encoding="utf-8") as f:
+                json.dump(res, f)
         except Exception:
             pass
-    res = analyze(path)
+    edits = load_edits(path) if with_edits else None
+    return apply_edits(res, edits) if edits else finalize(res)
+
+
+# ----------------------------------------------------------------- user corrections
+EDITS_DIR = os.path.join(CACHE_DIR, "edits")
+LABELS = ("Intro", "Build", "Drop", "Breakdown", "Verse", "Chorus", "Outro")
+
+
+def _edits_path(path):
+    st = os.stat(path)
+    key = f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}"
+    return os.path.join(EDITS_DIR, hashlib.sha1(key.encode()).hexdigest() + ".json")
+
+
+def load_edits(path):
     try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        with open(cp, "w", encoding="utf-8") as f:
-            json.dump(res, f)
+        with open(_edits_path(path), "r", encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
+        return None
+
+
+def save_edits(path, edits):
+    os.makedirs(EDITS_DIR, exist_ok=True)
+    with open(_edits_path(path), "w", encoding="utf-8") as f:
+        json.dump(edits, f, indent=1)
+
+
+def clear_edits(path=None):
+    """Remove corrections for one file, or for every file when path is None."""
+    if path is None:
+        import shutil
+        shutil.rmtree(EDITS_DIR, ignore_errors=True)
+        return
+    try:
+        os.remove(_edits_path(path))
+    except OSError:
         pass
-    return res
+
+
+def _derive_points(res):
+    secs = res["sections"]
+    nbars = res["nbars"]
+    intro = 0
+    for s_ in secs:
+        if s_["label"] not in ("Intro", "Build"):
+            intro = s_["start_bar"]
+            break
+    res["intro_bars"] = int(intro)
+    res["first_drop_bar"] = next((s_["start_bar"] for s_ in secs if s_["label"] in HIGH_LABELS), None)
+    out = nbars
+    for s_ in reversed(secs):
+        if s_["label"] != "Outro":
+            out = s_["end_bar"]
+            break
+    res["outro_start_bar"] = int(out)
+
+
+def _bar_time(bt, bar_p, k):
+    if 0 <= k < len(bt):
+        return bt[k]
+    return bt[0] + k * bar_p
+
+
+def apply_edits(res, edits):
+    """Apply user corrections: tempo, downbeat, section boundaries/labels, approved drop."""
+    r = json.loads(json.dumps(res))  # deep copy
+    old_bt = np.array(r["bar_times"])
+    old_bar_p = 4 * r["period"]
+    old_centers = old_bt[:-1] + old_bar_p / 2
+    old_E = np.array(r["bar_energy"][:len(old_centers)])
+    grid_changed = False
+    if edits.get("bpm"):
+        r["bpm"] = round(float(edits["bpm"]), 3)
+        r["period"] = 60.0 / r["bpm"]
+        grid_changed = True
+    if edits.get("downbeat") is not None:
+        grid_changed = True
+    if grid_changed:
+        bar_p = 4 * r["period"]
+        d = float(edits["downbeat"]) if edits.get("downbeat") is not None else float(old_bt[0])
+        b0 = d - np.floor(d / bar_p) * bar_p
+        bt = np.arange(b0, r["duration"] + 1e-6, bar_p)
+        r["bar_times"] = [float(t) for t in bt]
+        r["nbars"] = len(bt) - 1
+        r["beat0"] = float(b0 - np.floor(b0 / r["period"]) * r["period"])
+        centers = bt[:-1] + bar_p / 2
+        r["bar_energy"] = [round(float(v), 3) for v in np.interp(centers, old_centers, old_E)]
+        # carry detected sections over by time if the user didn't redraw them
+        if not edits.get("sections"):
+            conv = []
+            for s_ in res["sections"]:
+                sb = int(round((s_["start"] - b0) / bar_p))
+                conv.append([max(0, sb), s_["label"]])
+            edits = dict(edits, sections=conv)
+    bt = r["bar_times"]
+    nb = r["nbars"]
+    bar_p = 4 * r["period"]
+    if edits.get("sections"):
+        raw = sorted((int(a), l) for a, l in edits["sections"])
+        cleaned = []
+        for a, l in raw:
+            a = max(0, min(a, nb - 1))
+            if cleaned and a <= cleaned[-1][0]:
+                cleaned[-1] = (cleaned[-1][0], l)
+                continue
+            cleaned.append((a, l))
+        if cleaned[0][0] != 0:
+            cleaned.insert(0, (0, "Intro"))
+        E = np.array(r["bar_energy"])
+        secs = []
+        for k, (a, l) in enumerate(cleaned):
+            b = cleaned[k + 1][0] if k + 1 < len(cleaned) else nb
+            secs.append({"start_bar": a, "end_bar": b, "start": float(_bar_time(bt, bar_p, a)),
+                         "end": float(_bar_time(bt, bar_p, b)), "label": l,
+                         "energy": float(E[a:b].mean()) if b > a else 0.0})
+        ev = np.array([s_["energy"] for s_ in secs])
+        if len(ev) > 1 and np.ptp(ev) > 0:
+            ev = (ev - ev.min()) / np.ptp(ev)
+        for s_, e in zip(secs, ev):
+            s_["energy"] = round(float(e), 3)
+        r["sections"] = secs
+    if edits.get("drop_bar") is not None:
+        r = set_drop(r, int(edits["drop_bar"]))
+    _derive_points(r)
+    r["edited"] = True
+    r["drop_approved"] = bool(edits.get("approved"))
+    return finalize(r)
+
+
+def set_drop(r, bar):
+    """Make `bar` the start of the first drop (splitting sections as needed);
+    everything before it becomes Intro/Build."""
+    secs = r["sections"]
+    starts = [(s_["start_bar"], s_["label"]) for s_ in secs]
+    starts = [(a, l) for a, l in starts if a != bar]
+    starts.append((bar, "Drop"))
+    starts.sort()
+    out = []
+    for a, l in starts:
+        if a < bar:
+            l = "Intro"
+        out.append([a, l])
+    # with two or more sections before the drop, the last short one is the build
+    prev = [i for i, (a, _) in enumerate(out) if a < bar]
+    if len(prev) > 1 and bar - out[prev[-1]][0] <= 16:
+        out[prev[-1]][1] = "Build"
+    return apply_edits_sections(r, out)
+
+
+def apply_edits_sections(r, sections):
+    # rebuild sections on the existing grid
+    bt, nb, bar_p = r["bar_times"], r["nbars"], 4 * r["period"]
+    E = np.array(r["bar_energy"])
+    secs = []
+    for k, (a, l) in enumerate(sections):
+        b = sections[k + 1][0] if k + 1 < len(sections) else nb
+        if b <= a:
+            continue
+        secs.append({"start_bar": int(a), "end_bar": int(b), "start": float(_bar_time(bt, bar_p, a)),
+                     "end": float(_bar_time(bt, bar_p, b)), "label": l,
+                     "energy": float(E[a:b].mean())})
+    ev = np.array([s_["energy"] for s_ in secs])
+    if len(ev) > 1 and np.ptp(ev) > 0:
+        ev = (ev - ev.min()) / np.ptp(ev)
+    for s_, v in zip(secs, ev):
+        s_["energy"] = round(float(v), 3)
+    r = dict(r, sections=secs)
+    _derive_points(r)
+    return r
+
+
+# ----------------------------------------------------------------- drop confidence
+def drop_candidates(r, k=4):
+    """Bars where the arrangement energy jumps up the most (likely drops)."""
+    E = np.array(r["bar_energy"])
+    n = len(E)
+    cands = []
+    for b in range(4, n - 4):
+        jump = E[b:b + 4].mean() - E[max(0, b - 8):b].mean()
+        if jump <= 0.05:
+            continue
+        sc = jump * (1.25 if b % 8 == 0 else 1.1 if b % 4 == 0 else 1.0)
+        cands.append((sc, b))
+    cands.sort(reverse=True)
+    out = []
+    for sc, b in cands:
+        if all(abs(b - o) >= 6 for _, o in out):
+            out.append((round(float(sc), 3), int(b)))
+        if len(out) >= k:
+            break
+    return [{"bar": b, "score": sc, "time": float(r["bar_times"][b]) if b < len(r["bar_times"]) else 0.0}
+            for sc, b in out]
+
+
+def finalize(r):
+    """Attach drop confidence + candidates (cheap, works on cached results)."""
+    r = dict(r)
+    r["drop_candidates"] = drop_candidates(r)
+    fd = r.get("first_drop_bar")
+    if r.get("drop_approved"):
+        conf = 1.0
+    elif fd is None:
+        conf = 0.0
+    else:
+        E = np.array(r["bar_energy"])
+        spread = max(0.08, float(np.percentile(E, 90) - np.percentile(E, 10)))
+        jump = E[fd:fd + 4].mean() - E[max(0, fd - 8):fd].mean() if fd >= 4 else 0.0
+        conf = float(np.clip((jump / spread - 0.3) / 0.5, 0, 1))
+        if fd % 4:
+            conf *= 0.8
+        others = [c for c in r["drop_candidates"] if abs(c["bar"] - fd) >= 6 and c["bar"] < fd]
+        if others and jump > 0 and others[0]["score"] > 1.05 * jump:
+            conf *= 0.6   # a similar-looking jump earlier in the track
+        highs = [s_ for s_ in r["sections"] if s_["label"] in HIGH_LABELS]
+        if highs and sum(h["end_bar"] - h["start_bar"] for h in highs) > 0.8 * r["nbars"]:
+            conf *= 0.5   # nearly the whole track looks like one drop
+    r["drop_confidence"] = round(conf, 2)
+    r["drop_uncertain"] = conf < 0.5 and not r.get("drop_approved")
+    return r
 
 
 # ----------------------------------------------------------------- helpers

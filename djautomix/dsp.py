@@ -83,9 +83,10 @@ def wsola(x, in_pos, n_out, frame=2048, tol=512):
     mono = xp.mean(axis=1)
     out = np.zeros((n_frames * hop + frame, C), np.float32)
     desired = np.asarray(in_pos, float)
-    prev = int(round(desired[0])) + pad
+    prev = int(round(desired[0])) - frame // 2 + pad
     for k in range(n_frames):
-        target = int(round(desired[min(k, len(desired) - 1)])) + pad
+        # desired[k] = input position that should sound at the CENTRE of output frame k
+        target = int(round(desired[min(k, len(desired) - 1)])) - frame // 2 + pad
         if k == 0:
             pos = target
         else:
@@ -109,12 +110,15 @@ def wsola(x, in_pos, n_out, frame=2048, tol=512):
     return out[:n_out]
 
 
-def render_track_audio(x, tmap, mix_t0, mix_t1, keylock=True):
+def render_track_audio(x, tmap, mix_t0, mix_t1, keylock=True, pitch_pts=None):
     """Render native audio x (N,C) for mix-time range [mix_t0, mix_t1)
-    following the track's time-map. Returns (n, C)."""
+    following the track's time-map. pitch_pts: [(mix_time, semitones)] for
+    key shifting / key glides. Returns (n, C)."""
     n_out = int(round((mix_t1 - mix_t0) * SR))
     if n_out <= 0:
         return np.zeros((0, x.shape[1]), np.float32)
+    if pitch_pts and any(abs(p[1]) > 1e-3 for p in pitch_pts):
+        return _render_pitched(x, tmap, mix_t0, n_out, pitch_pts)
     # constant-speed-1 fast path
     nat0 = tmap.mix_to_nat(mix_t0)
     spds = tmap.spd
@@ -129,7 +133,7 @@ def render_track_audio(x, tmap, mix_t0, mix_t1, keylock=True):
         hop = 1024
         lead = hop  # pre-roll so the first output samples get full overlap
         n_frames = int(np.ceil((n_out + lead) / hop)) + 2
-        tm = (mix_t0 - lead / SR) + np.arange(n_frames) * hop / SR
+        tm = (mix_t0 - lead / SR) + (np.arange(n_frames) * hop + hop) / SR
         pos = tmap.mix_to_nat(tm) * SR
         return wsola(x, pos, n_out + lead)[lead:]
     # vinyl: variable-rate resampling (pitch follows speed)
@@ -312,4 +316,32 @@ def fx_echo(src, n, beat, delay_beats=0.75, feedback=0.55):
         out[s:e] += r
         g *= feedback
         k += 1
+    return out
+
+
+def _render_pitched(x, tmap, mix_t0, n_out, pitch_pts):
+    """Independent tempo + pitch: WSOLA into an intermediate timeline u where
+    du/dt = q(t) (q = pitch ratio), then resample z(u(t)). Reading z q-times
+    faster raises the pitch by q while WSOLA keeps the tempo at the time-map's."""
+    pts = sorted(pitch_pts)
+    pt, ps = [p[0] for p in pts], [p[1] for p in pts]
+    lead = 2048 / SR
+    dt = 1.0 / 400
+    tg = mix_t0 - lead + np.arange(int((n_out / SR + 2 * lead) / dt) + 2) * dt
+    qg = 2.0 ** (np.interp(tg, pt, ps) / 12.0)
+    ug = np.concatenate([[0.0], np.cumsum((qg[1:] + qg[:-1]) * 0.5 * dt)])
+    u_end = ug[-1]
+    hop = 1024
+    n_z = int(u_end * SR) + 1
+    n_frames = int(np.ceil(n_z / hop)) + 2
+    uj = (np.arange(n_frames) * hop + hop) / SR      # frame centres (frame = 2*hop)
+    tj = np.interp(uj, ug, tg)
+    pos = tmap.mix_to_nat(tj) * SR
+    z = wsola(x, pos, n_z)
+    t_out = mix_t0 + np.arange(n_out) / SR
+    u_out = np.interp(t_out, tg, ug) * SR
+    idx = np.arange(len(z))
+    out = np.empty((n_out, x.shape[1]), np.float32)
+    for c in range(x.shape[1]):
+        out[:, c] = np.interp(u_out, idx, z[:, c])
     return out

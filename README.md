@@ -6,7 +6,9 @@ Drop songs onto the window and DJ AutoMix builds a real DJ mix: it analyzes ever
 
 ## Download (Windows)
 
-Grab the latest `DJAutoMix-vX.Y.Z-windows.zip` from **[Releases](https://github.com/kefirman9000/auto-dj/releases/latest)**, unzip it anywhere and run `DJAutoMix.exe`.
+Grab the latest release from **[Releases](https://github.com/kefirman9000/auto-dj/releases/latest)**, unzip it anywhere and run `DJAutoMix.exe`:
+- `DJAutoMix-vX.Y.Z-windows.zip`: standard build
+- `DJAutoMix-vX.Y.Z-ai-windows.zip`: adds AI stem separation with vocals (Demucs). Larger download; the ~80 MB model downloads on first use.
 The app checks for new versions on startup. Click **⟳ Check for Updates** to download and install one; the app restarts itself.
 
 ## What it does
@@ -21,24 +23,36 @@ The app checks for new versions on startup. Click **⟳ Check for Updates** to d
 
 **Ordering:** auto-orders the set for harmonic compatibility, close BPMs and a rising energy arc, or keeps your order (▲/▼).
 
-**Tempo**
+**Tempo and key**
 - *Follow the music:* each incoming track is synced to the one playing
-- **BPM sliding:** the playing track glides its tempo toward the next song's real BPM over 8/16/32 bars (or the whole track), so the set drifts naturally from 122 → 128 → 140 instead of being stuck at one tempo
-- *Lock to fixed BPM*
-- Max tempo change limit; tracks beyond it get a non-beatmatched transition (echo out, cut on the drop…)
-- **Keylock** (built-in variable-rate WSOLA time-stretch) or vinyl-style pitch-follows-speed
+- **BPM sliding:** the playing track glides its tempo toward the next song's real BPM over 8/16/32 bars (or the whole track)
+- *Lock to fixed BPM*, with a max tempo-change limit; tracks beyond it get a non-beatmatched transition
+- **Key matching:** when keys clash, the next song is transposed up to ±2 semitones to a compatible key, or it *glides back* to its real key after the blend, or the current song *slides* into the next song's key
+- **Keylock** (built-in variable-rate WSOLA) or vinyl-style pitch-follows-speed
 
-**Mix styles** (auto-chosen by song structure, and you can override each transition)
+**Transitions** (the "Feel" setting picks the mix: Smooth, Mixed or Energetic)
+- **One drop per song** (default): each song plays its drop, then the next song's intro and build blend in over the breakdown while the current song slowly fades, so the *next* drop is the next song's. Short intros are looped to keep the blend long.
+- Long equal-power fades, 30+ seconds at any tempo (16–64 bars)
+
 | Style | What happens |
 |---|---|
-| Long Blend | B's intro rides over A's outro, bass swap on the phrase, B's drop lands as A leaves |
-| Double Drop | Both builds overlap and both drops hit together; B takes the bass |
-| Drop to Drop | A's last drop ends on the phrase and B's drop slams straight in (back-to-back drops) |
-| Build Swap | A's build-up plays, but B's drop hits instead of A's |
-| Breakdown Bridge | A's drop ends and filters away while B's breakdown/build takes over before B drops |
-| Echo Out | A echoes out on the last beat and B starts fresh (works across any tempo) |
+| Build Blend | B's intro/build blends over A's breakdown/build while A fades; B's drop lands where A's next drop would be |
+| Long Blend | B's intro rides over A's outro, bass swap on the phrase |
+| Stem Swap | phrase-by-phrase handover: B's drums, then bass, then vocals/music replace A's |
+| Double Drop | both builds overlap and both drops hit together; B takes the drums and bass |
+| Drop to Drop | B's build rises underneath A's last drop, then B's drop takes over |
+| Build Swap | B's build layers under A's build, and B's drop hits instead of A's |
+| Breakdown Bridge | A's drop filters away while B's breakdown/build takes over |
+| Echo Out | A echoes out while B's intro rises (works across any tempo) |
 
-**Build-up and drop FX:** Noise Riser (with high-pass sweep), Snare Roll (1/4 → 1/32 accelerating), Stutter Roll (beat-repeat), Vinyl Rewind, Tape Stop, Drop Gap, Echo Freeze. Pick which ones are allowed, how often they happen, and a variation seed (🎲 Reshuffle).
+**Stems:** *Built-in* (drums / bass / music, no download) or *AI - Demucs* (adds vocals, so vocals never clash; AI build only, the model downloads on first use). Separation runs only around transitions.
+
+**Build-up and drop FX:** Noise Riser, Snare Roll, Stutter Roll, Vinyl Rewind, Tape Stop, Drop Gap, Echo Freeze. Choose which are allowed, how often, and a variation seed.
+
+**Fix the analysis / approve drops**
+- Songs where the app isn't sure about the drop are marked **⚠ Check drop**. Click **Review drops** to step through them: listen to the candidates, then approve or pick one (or set it at the playhead).
+- Double-click any song to open the editor: waveform with beat grid and energy curve, BPM ×2/÷2/×1.5/×⅔, "bar 1 starts at playhead", ±beat/±10 ms nudges, a click track to check the grid, draggable section edges, right-click to relabel/split/merge/set the drop. Corrections are saved per file.
+- **↺ Reset** menu: reset settings, clear transition overrides, or clear all corrections.
 
 **Output:** preview playback with a clickable, zoomable timeline (Ctrl+wheel to zoom). Export to MP3 / WAV / FLAC, plus a tracklist `.txt` and `.cue` sheet.
 
@@ -65,6 +79,8 @@ djautomix/planner.py    ordering, tempo/slide, mix styles, FX placement
 djautomix/dsp.py        time-maps, WSOLA keylock stretch, filters, FX generators
 djautomix/renderer.py   renders the plan, mastering, MP3/WAV/FLAC + tracklist/CUE
 djautomix/gui.py        PySide6 interface
-djautomix/updater.py    GitHub Releases self-updater
+djautomix/stems.py      stem separation (built-in DSP / Demucs AI)
+djautomix/editor.py     section, beat-grid and drop editor
+djautomix/updater.py    GitHub Releases self-updater (keeps your build flavor)
 tools/make_test_songs.py  synthetic test tracks used by CI
 ```

@@ -59,11 +59,15 @@ def render(plan, out_path, keylock=True, progress=None, cancel=None):
             tr = P["track"]
             prog(i / ntr * 0.9, f"Rendering {i + 1}/{ntr}: {tr['title']}")
             x = load_stereo(tr["path"])
+            for ax in [a for a in plan.get("aux", []) if a["track"]["path"] == tr["path"]]:
+                _render_segment(ax, x, mm, N, plan, keylock)
             m0, m1 = P["mix_start_play"], P["mix_end"]
-            y = dsp.render_track_audio(x, P["tmap"], m0, m1, keylock=keylock)
+            y = dsp.render_track_audio(x, P["tmap"], m0, m1, keylock=keylock,
+                                       pitch_pts=P.get("pitch_pts") if keylock else None)
             if len(y) == 0:
                 continue
             t = m0 + np.arange(len(y)) / SR
+            y = _apply_stems(y, t, P, plan.get("stems", "off"), prog_msg=lambda m: prog(i / ntr * 0.9, m))
             e_lo, e_hi = _env(P["env"]["lo"], t), _env(P["env"]["hi"], t)
             if e_lo is not None or e_hi is not None:
                 lo, hi = dsp.split_bands(y)
@@ -71,9 +75,18 @@ def render(plan, out_path, keylock=True, progress=None, cancel=None):
             for f in P["filters"]:
                 pts = sorted(f["points"])
                 s0 = int(max(0, (pts[0][0] - m0) * SR))
-                if s0 < len(y):
-                    fr = np.interp(t[s0:], [p[0] for p in pts], [p[1] for p in pts])
-                    y[s0:] = dsp.filter_sweep(y[s0:], f["kind"], fr)
+                s1 = int(min(len(y), (pts[-1][0] - m0) * SR + 1))
+                if s1 - s0 < 64:
+                    continue
+                last_point = pts[-1][0] < t[-1] - 0.05
+                fr = np.interp(t[s0:s1], [p[0] for p in pts], [p[1] for p in pts])
+                filt = dsp.filter_sweep(y[s0:s1], f["kind"], fr)
+                if last_point:
+                    # hand back to the unfiltered signal smoothly after the sweep ends
+                    xf = min(len(filt), int(0.03 * SR))
+                    w = dsp.fade(xf, "out")[:, None]
+                    filt[-xf:] = filt[-xf:] * w + y[s1 - xf:s1] * (1 - w)
+                y[s0:s1] = filt
             e_v = _env(P["env"]["vol"], t)
             if e_v is not None:
                 y *= e_v[:, None]
@@ -125,6 +138,81 @@ def render(plan, out_path, keylock=True, progress=None, cancel=None):
         return out_path
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+STEM_KEYS = ("drums", "bass", "vocals", "music")
+
+
+def _render_segment(P, x, mm, N, plan, keylock):
+    """Render an auxiliary segment (e.g. an intro loop) with its automation."""
+    m0, m1 = P["mix_start_play"], P["mix_end"]
+    y = dsp.render_track_audio(x, P["tmap"], m0, m1, keylock=keylock,
+                               pitch_pts=P.get("pitch_pts") if keylock else None)
+    if len(y) == 0:
+        return
+    t = m0 + np.arange(len(y)) / SR
+    y = _apply_stems(y, t, P, plan.get("stems", "off"))
+    e_lo, e_hi = _env(P["env"]["lo"], t), _env(P["env"]["hi"], t)
+    if e_lo is not None or e_hi is not None:
+        lo, hi = dsp.split_bands(y)
+        y = lo * (e_lo[:, None] if e_lo is not None else 1) + hi * (e_hi[:, None] if e_hi is not None else 1)
+    for f in P["filters"]:
+        pts = sorted(f["points"])
+        s0 = int(max(0, (pts[0][0] - m0) * SR))
+        s1 = int(min(len(y), (pts[-1][0] - m0) * SR + 1))
+        if s1 - s0 >= 64:
+            fr = np.interp(t[s0:s1], [p[0] for p in pts], [p[1] for p in pts])
+            y[s0:s1] = dsp.filter_sweep(y[s0:s1], f["kind"], fr)
+    e_v = _env(P["env"]["vol"], t)
+    if e_v is not None:
+        y *= e_v[:, None]
+    f = min(len(y) // 4, int(0.004 * SR))
+    if f > 0:
+        y[:f] *= dsp.fade(f, "in")[:, None]
+        y[-f:] *= dsp.fade(f, "out")[:, None]
+    y *= 10 ** (P["gain_db"] / 20)
+    i0 = int(round(m0 * SR))
+    a, b = max(0, i0), min(N, i0 + len(y))
+    if b > a:
+        mm[a:b] += y[a - i0:b - i0]
+
+
+def _apply_stems(y, t, P, engine, prog_msg=None):
+    """Separate only where stem envelopes are active, apply them, recombine."""
+    env = P["env"]
+    keys = [k for k in STEM_KEYS if env.get(k)]
+    if not keys or engine == "off":
+        return y
+    from . import stems as stem_mod
+    pts = sorted(p[0] for k in keys for p in env[k])
+    # cluster keypoints into windows (one per transition)
+    wins, cur = [], [pts[0], pts[0]]
+    for x in pts[1:]:
+        if x - cur[1] > 8.0:
+            wins.append(cur)
+            cur = [x, x]
+        else:
+            cur[1] = x
+    wins.append(cur)
+    m0 = t[0]
+    have = stem_mod.engine_stems(engine)
+    for a, b in wins:
+        s0 = int(max(0, (a - 1.0 - m0) * SR))
+        s1 = int(min(len(y), (b + 1.0 - m0) * SR))
+        if s1 - s0 < SR // 2:
+            continue
+        if prog_msg:
+            prog_msg(f"Separating stems ({engine}) for {P['track']['title']}")
+        seg = y[s0:s1]
+        st = stem_mod.separate(seg, engine)
+        tt = t[s0:s1]
+        out = np.zeros_like(seg)
+        for name, audio in st.items():
+            k = name if name in have else "music"
+            g = _env(env.get(k), tt)
+            out += audio * (g[:, None] if g is not None else 1.0)
+        y[s0:s1] = out
+    return y
 
 
 def _soft_clip(c, knee=0.85):
