@@ -11,18 +11,6 @@ for pkg in ("librosa", "soundfile", "soxr", "audioread", "lazy_loader", "certifi
 hiddenimports += ["sklearn.utils._typedefs", "sklearn.neighbors._partition_nodes",
                   "scipy.special._cdflib", "djautomix.analysis", "djautomix.editor", "djautomix.stems"]
 
-# AI flavor: bundle Demucs (+ PyTorch) for AI stem separation
-if os.environ.get("DJ_FLAVOR") == "ai":
-    for pkg in ("demucs", "openunmix", "julius", "einops", "dora", "lameenc", "treetable", "yaml", "tqdm"):
-        try:
-            d, b, h = collect_all(pkg)
-            datas += d
-            binaries += b
-            hiddenimports += h
-        except Exception as e:
-            print("collect_all failed for", pkg, e)
-    hiddenimports += ["torch", "torchaudio"]
-
 a = Analysis(
     ["main.py"],
     pathex=["."],

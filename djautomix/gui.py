@@ -115,16 +115,17 @@ class UpdateWorker(QThread):
     downloaded = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, info=None):
+    def __init__(self, info=None, dl_name="DJAutoMix_update.zip"):
         super().__init__()
         self.info = info
+        self.dl_name = dl_name
 
     def run(self):
         try:
             if self.info is None:
                 self.checked.emit(updater.check())
             else:
-                self.downloaded.emit(updater.download(self.info, lambda f: self.progress.emit(f)))
+                self.downloaded.emit(updater.download(self.info, lambda f: self.progress.emit(f), self.dl_name))
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -480,14 +481,21 @@ class MainWindow(QMainWindow):
         self.c_stems = QComboBox()
         for k in ("off", "dsp", "demucs"):
             self.c_stems.addItem(stem_mod.ENGINE_LABELS[k], k)
-        if not stem_mod.demucs_available():
-            it = self.c_stems.model().item(2)
-            it.setEnabled(False)
-            it.setToolTip("Needs the AI build of DJ AutoMix")
         self.c_stems.setCurrentIndex(1)
+        self._stems_prev = 1
+        self.btn_ai = QToolButton()
+        self.btn_ai.setPopupMode(QToolButton.InstantPopup)
+        self.btn_ai.setToolTip("AI stem separation add-on (Demucs)")
+        self._refresh_ai_button()
+        sh = QHBoxLayout()
+        sh.setContentsMargins(0, 0, 0, 0)
+        sh.addWidget(self.c_stems, 1)
+        sh.addWidget(self.btn_ai)
+        shw = QWidget()
+        shw.setLayout(sh)
         ff.addRow("Feel", self.c_feel)
         ff.addRow("Drops", self.c_drops)
-        ff.addRow("Stems", self.c_stems)
+        ff.addRow("Stems", shw)
         v2.addLayout(ff)
         v2.addWidget(QLabel("<span style='color:#7b8494'>Mix styles auto picks from:</span>"))
         self.k_styles = {}
@@ -537,8 +545,9 @@ class MainWindow(QMainWindow):
         g.addWidget(gb2, 0, 1)
         g.addWidget(gb3, 1, 1)
 
+        self.c_stems.currentIndexChanged.connect(self._stems_changed)
         for wdg in [self.c_order, self.c_tempo, self.c_slide, self.c_len, self.c_key, self.c_feel,
-                    self.c_drops, self.c_stems]:
+                    self.c_drops]:
             wdg.currentIndexChanged.connect(self.settings_changed)
         for wdg in [self.s_bpm, self.s_stretch, self.s_seed, self.s_keymax]:
             wdg.valueChanged.connect(self.settings_changed)
@@ -705,6 +714,86 @@ class MainWindow(QMainWindow):
         self.refresh_table()
         self.timeline.set_plan(None)
         self.ttable.setRowCount(0)
+
+    # ------------------------------------------------------------ AI add-on
+    def _refresh_ai_button(self):
+        m = QMenu(self)
+        if stem_mod.demucs_available():
+            self.btn_ai.setText("AI ✓")
+            m.addAction("AI add-on installed (Demucs)").setEnabled(False)
+            m.addAction("Remove AI add-on…", self.remove_ai_addon)
+        else:
+            self.btn_ai.setText("AI ⬇")
+            m.addAction("Download AI add-on (Demucs)…", lambda: self.install_ai_addon())
+        self.btn_ai.setMenu(m)
+
+    def _stems_changed(self, idx):
+        if self.c_stems.currentData() == "demucs" and not stem_mod.demucs_available():
+            self.c_stems.blockSignals(True)
+            self.c_stems.setCurrentIndex(self._stems_prev)
+            self.c_stems.blockSignals(False)
+            self.install_ai_addon(then_select=True)
+            return
+        self._stems_prev = idx
+        self.settings_changed()
+
+    def install_ai_addon(self, then_select=False):
+        if not updater.is_frozen():
+            QMessageBox.information(self, APP_NAME, "Running from source: install it with\n\n"
+                                    "pip install torch torchaudio demucs")
+            return
+        self.status.setText("Looking for the AI add-on…")
+        QApplication.processEvents()
+        try:
+            info = updater.find_addon()
+        except Exception as e:
+            info = None
+        if not info:
+            QMessageBox.warning(self, APP_NAME, "Couldn't find the AI add-on for this version online.\n"
+                                "Check your connection, or update DJ AutoMix first.")
+            return
+        mb = info["asset_size"] / 1e6
+        if QMessageBox.question(
+                self, APP_NAME,
+                f"Download the AI stems add-on (Demucs, about {mb:.0f} MB)?\n\n"
+                "It separates drums, bass, VOCALS and the rest much more cleanly, so vocals never "
+                "clash in Stem Swaps and Build Blends. Rendering transitions takes longer.\n\n"
+                "The AI model itself (~80 MB) downloads the first time it's used.") != QMessageBox.Yes:
+            self.status.setText("")
+            return
+        self._ai_select = then_select
+        self._ai = UpdateWorker(dict(info), dl_name="DJAutoMix_ai_addon.zip")
+        self._ai.progress.connect(lambda f: (self.progress.setValue(int(f * 100)),
+                                             self.status.setText(f"Downloading AI add-on… {int(f * 100)}%")))
+        self._ai.downloaded.connect(self._ai_downloaded)
+        self._ai.failed.connect(lambda e: QMessageBox.warning(self, APP_NAME, f"Download failed:\n{e}"))
+        self._ai.start()
+
+    def _ai_downloaded(self, zip_path):
+        self.status.setText("Installing AI add-on…")
+        QApplication.processEvents()
+        try:
+            stem_mod.install_addon(zip_path)
+            os.remove(zip_path)
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"Couldn't install the AI add-on:\n{e}")
+            return
+        self._refresh_ai_button()
+        if stem_mod.demucs_available():
+            self.status.setText("AI add-on installed.")
+            if getattr(self, "_ai_select", False):
+                self.c_stems.setCurrentIndex(self.c_stems.findData("demucs"))
+        else:
+            QMessageBox.warning(self, APP_NAME, "The add-on installed but couldn't be loaded. Restart DJ AutoMix and try again.")
+
+    def remove_ai_addon(self):
+        if QMessageBox.question(self, APP_NAME, "Remove the AI add-on? Stems will use the normal built-in engine.") != QMessageBox.Yes:
+            return
+        if self.c_stems.currentData() == "demucs":
+            self.c_stems.setCurrentIndex(self.c_stems.findData("dsp"))
+        done = stem_mod.remove_addon()
+        self._refresh_ai_button()
+        self.status.setText("AI add-on removed." if done else "AI add-on will be fully removed after a restart.")
 
     # ------------------------------------------------------------ editing / review / reset
     def edit_selected(self):

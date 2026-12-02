@@ -41,14 +41,13 @@ def _open(url, timeout=20):
         return urllib.request.urlopen(req, timeout=timeout, context=ctx)
 
 
-def flavor():
-    """'ai' for the build that bundles Demucs, else 'standard'."""
-    try:
-        with open(os.path.join(app_dir(), "flavor.txt"), encoding="utf-8") as f:
-            return f.read().strip() or "standard"
-    except OSError:
-        from .stems import demucs_available
-        return "ai" if demucs_available() else "standard"
+def _app_asset(assets):
+    """The app zip (not the AI add-on)."""
+    for a in assets:
+        n = a["name"].lower()
+        if n.endswith("-windows.zip") and "addon" not in n and "-ai-" not in n:
+            return a
+    return None
 
 
 def check():
@@ -56,16 +55,30 @@ def check():
     with _open(API) as r:
         data = json.load(r)
     latest = data.get("tag_name", "0")
-    names = [a for a in data.get("assets", []) if a["name"].lower().endswith("windows.zip")]
-    want_ai = flavor() == "ai"
-    asset = next((a for a in names if a["name"].lower().endswith("-ai-windows.zip") == want_ai), None)
+    asset = _app_asset(data.get("assets", []))
     return {"available": _ver(latest) > _ver(__version__), "latest": latest, "current": __version__,
             "url": data.get("html_url"), "asset_url": asset["browser_download_url"] if asset else None,
             "asset_size": asset["size"] if asset else 0, "notes": data.get("body") or ""}
 
 
-def download(info, progress=None):
-    dst = os.path.join(tempfile.gettempdir(), "DJAutoMix_update.zip")
+def find_addon():
+    """The AI add-on built alongside this app version (falls back to the latest release)."""
+    urls = [f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/v{__version__}", API]
+    for u in urls:
+        try:
+            with _open(u) as r:
+                data = json.load(r)
+        except Exception:
+            continue
+        for a in data.get("assets", []):
+            if "ai-addon" in a["name"].lower():
+                return {"asset_url": a["browser_download_url"], "asset_size": a["size"],
+                        "tag": data.get("tag_name")}
+    return None
+
+
+def download(info, progress=None, name="DJAutoMix_update.zip"):
+    dst = os.path.join(tempfile.gettempdir(), name)
     with _open(info["asset_url"], timeout=60) as r, open(dst, "wb") as f:
         total = int(r.headers.get("Content-Length") or info.get("asset_size") or 0)
         done = 0
@@ -131,7 +144,7 @@ ping -n 2 -w 500 127.0.0.1 >NUL
 goto wait
 :copy
 echo [%time%] copying new files >> "{log}"
-robocopy "{src}" "{target}" /E /R:10 /W:1 /NFL /NDL /NJH /NJS >> "{log}" 2>&1
+robocopy "{src}" "{target}" /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS >> "{log}" 2>&1
 if %errorlevel% GEQ 8 echo [%time%] robocopy reported errors (%errorlevel%) >> "{log}"
 echo [%time%] restarting >> "{log}"
 start "" /D "{target}" "{exe}"

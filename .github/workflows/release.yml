@@ -4,9 +4,12 @@ name: Windows release
 # __version__ that doesn't have a GitHub release yet. To ship an update:
 # bump __version__, commit, push to main.
 #
-# Two builds are attached to every release:
-#   DJAutoMix-vX-windows.zip     standard (built-in drums/bass/music stems)
-#   DJAutoMix-vX-ai-windows.zip  + Demucs AI stems (vocals too), larger download
+# Attached to every release:
+#   DJAutoMix-vX-windows.zip           the app
+#   DJAutoMix-vX-ai-addon-windows.zip  optional AI stems add-on (PyTorch + Demucs),
+#                                      downloaded from inside the app on request
+#   DJAutoMix-vX-ai-windows.zip        same app zip, so installs of the old
+#                                      separate AI build update onto the single app
 on:
   push:
     branches: [main]
@@ -51,12 +54,6 @@ jobs:
   build:
     needs: version
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        flavor: [standard, ai]
-    env:
-      DJ_FLAVOR: ${{ matrix.flavor }}
     steps:
       - uses: actions/checkout@v4
 
@@ -66,14 +63,9 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
-          if ($env:DJ_FLAVOR -eq "ai") {
-            pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
-            pip install demucs
-          }
 
       - name: Stamp version
         shell: pwsh
@@ -85,23 +77,17 @@ jobs:
       - name: Build app
         run: pyinstaller --noconfirm --clean DJAutoMix.spec
 
-      - name: Mark flavor
-        shell: pwsh
-        run: Set-Content -Path dist\DJAutoMix\flavor.txt -Value $env:DJ_FLAVOR -NoNewline
-
-      - name: Smoke test (analyze + plan + stems + render)
+      - name: Smoke test (analyze + plan + built-in stems + render)
         shell: pwsh
         run: |
           python tools/make_test_songs.py st
-          if ($env:DJ_FLAVOR -eq "ai") { $env:DJAUTOMIX_STEMS = "demucs" } else { $env:DJAUTOMIX_STEMS = "dsp" }
+          $env:DJAUTOMIX_STEMS = "dsp"
           $p = Start-Process -FilePath "dist\DJAutoMix\DJAutoMix.exe" -ArgumentList "--selftest","st","st\out.wav" -Wait -PassThru
           if (Test-Path st\out.wav.log) { Get-Content st\out.wav.log }
           if (Test-Path st\out.wav.error.txt) { Get-Content st\out.wav.error.txt }
           if ($p.ExitCode -ne 0 -or -not (Test-Path st\out.wav)) { throw "selftest failed ($($p.ExitCode))" }
-          Write-Host "Selftest OK: $((Get-Item st\out.wav).Length) bytes"
 
       - name: Update + restart test
-        if: matrix.flavor == 'standard'
         shell: pwsh
         run: |
           Compress-Archive -Path dist\DJAutoMix -DestinationPath upd.zip
@@ -114,20 +100,44 @@ jobs:
           Get-Content "$env:TEMP\DJAutoMix_update.log" -ErrorAction SilentlyContinue
           if (-not (Test-Path $marker)) { throw "app did not restart after update" }
           Write-Host "Restarted: $(Get-Content $marker)"
-          Remove-Item Env:DJAUTOMIX_UPDATE_MARKER
+
+      - name: Build AI add-on (PyTorch CPU + Demucs, same Python as the app)
+        shell: pwsh
+        run: |
+          python -m pip install --target addon torch torchaudio demucs --extra-index-url https://download.pytorch.org/whl/cpu
+          # the app already bundles these; keep its copies authoritative
+          Get-ChildItem addon -Directory | Where-Object { $_.Name -match '^(numpy|scipy|soundfile|_soundfile|setuptools|pip|bin)([-_.].*)?$' } | Remove-Item -Recurse -Force
+          Get-ChildItem addon -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+          $py = python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
+          @{ python = $py; version = "${{ needs.version.outputs.tag }}"; engine = "demucs" } | ConvertTo-Json | Set-Content addon\addon.json
+          Get-Content addon\addon.json
+          "{0:N0} MB" -f ((Get-ChildItem addon -Recurse | Measure-Object Length -Sum).Sum / 1MB)
+
+      - name: Test app with AI add-on (Demucs model download + separation + render)
+        shell: pwsh
+        run: |
+          $env:DJAUTOMIX_AI_ADDON = (Resolve-Path addon).Path
+          $env:DJAUTOMIX_STEMS = "demucs"
+          Remove-Item st\out.wav, st\out.wav.log -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "dist\DJAutoMix\DJAutoMix.exe" -ArgumentList "--selftest","st","st\out.wav" -Wait -PassThru
+          if (Test-Path st\out.wav.log) { Get-Content st\out.wav.log }
+          if (Test-Path st\out.wav.error.txt) { Get-Content st\out.wav.error.txt }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path st\out.wav)) { throw "AI add-on selftest failed ($($p.ExitCode))" }
 
       - name: Zip
         shell: pwsh
         run: |
-          $suffix = if ($env:DJ_FLAVOR -eq "ai") { "-ai" } else { "" }
-          $name = "DJAutoMix-${{ needs.version.outputs.tag }}$suffix-windows.zip"
-          Compress-Archive -Path dist\DJAutoMix -DestinationPath $name
-          "ZIP_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $tag = "${{ needs.version.outputs.tag }}"
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path dist\DJAutoMix -DestinationPath "out\DJAutoMix-$tag-windows.zip"
+          Copy-Item "out\DJAutoMix-$tag-windows.zip" "out\DJAutoMix-$tag-ai-windows.zip"
+          Compress-Archive -Path addon\* -DestinationPath "out\DJAutoMix-$tag-ai-addon-windows.zip"
+          Get-ChildItem out | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: DJAutoMix-${{ matrix.flavor }}
-          path: ${{ env.ZIP_NAME }}
+          name: DJAutoMix-windows
+          path: out/*.zip
           compression-level: 0
 
   release:

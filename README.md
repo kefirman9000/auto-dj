@@ -6,9 +6,9 @@ Drop songs onto the window and DJ AutoMix builds a real DJ mix: it analyzes ever
 
 ## Download (Windows)
 
-Grab the latest release from **[Releases](https://github.com/kefirman9000/auto-dj/releases/latest)**, unzip it anywhere and run `DJAutoMix.exe`:
-- `DJAutoMix-vX.Y.Z-windows.zip`: standard build
-- `DJAutoMix-vX.Y.Z-ai-windows.zip`: adds AI stem separation with vocals (Demucs). Larger download; the ~80 MB model downloads on first use.
+Grab `DJAutoMix-vX.Y.Z-windows.zip` from **[Releases](https://github.com/kefirman9000/auto-dj/releases/latest)**, unzip it anywhere and run `DJAutoMix.exe`.
+
+AI stem separation is an optional add-on: choose **Stems → AI - Demucs** (or click **AI ⬇** next to it) and the app downloads and installs it for you, no reinstall needed. Remove it again from the same button.
 The app checks for new versions on startup. Click **⟳ Check for Updates** to download and install one; the app restarts itself.
 
 ## What it does
@@ -45,7 +45,12 @@ The app checks for new versions on startup. Click **⟳ Check for Updates** to d
 | Breakdown Bridge | A's drop filters away while B's breakdown/build takes over |
 | Echo Out | A echoes out while B's intro rises (works across any tempo) |
 
-**Stems:** *Built-in* (drums / bass / music, no download) or *AI - Demucs* (adds vocals, so vocals never clash; AI build only, the model downloads on first use). Separation runs only around transitions.
+**Stems:** choose per mix:
+- *Off*: plain EQ mixing
+- *Normal - built-in*: drums / bass / music, fast, no download
+- *AI - Demucs*: drums / bass / **vocals** / music, much cleaner, so vocals never clash. Optional add-on downloaded in-app (PyTorch + Demucs, CPU); the ~80 MB model downloads on first use. Slower to render.
+
+Separation only runs around transitions.
 
 **Build-up and drop FX:** Noise Riser, Snare Roll, Stutter Roll, Vinyl Rewind, Tape Stop, Drop Gap, Echo Freeze. Choose which are allowed, how often, and a variation seed.
 
@@ -81,6 +86,6 @@ djautomix/renderer.py   renders the plan, mastering, MP3/WAV/FLAC + tracklist/CU
 djautomix/gui.py        PySide6 interface
 djautomix/stems.py      stem separation (built-in DSP / Demucs AI)
 djautomix/editor.py     section, beat-grid and drop editor
-djautomix/updater.py    GitHub Releases self-updater (keeps your build flavor)
+djautomix/updater.py    GitHub Releases self-updater + AI add-on lookup
 tools/make_test_songs.py  synthetic test tracks used by CI
 ```

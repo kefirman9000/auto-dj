@@ -19,6 +19,7 @@ def selftest(folder, out):
         import numpy as np
         from djautomix import stems
         from djautomix.renderer import load_stereo
+        assert stems.demucs_available(), f"AI add-on not loadable from {stems.addon_dir()}"
         x = load_stereo(files[0])[: 44100 * 8]
         st = stems._separate_demucs(x)
         assert set(st) >= {"drums", "bass", "vocals", "music"}, st.keys()

@@ -11,8 +11,13 @@ Engines
 Every engine returns stems that sum exactly to the input (any residual is
 folded into "music"), so untouched stems recombine to the original audio.
 """
+import importlib
+import json
 import os
+import shutil
+import sys
 import threading
+import zipfile
 
 import numpy as np
 import librosa
@@ -21,7 +26,7 @@ SR = 44100
 STEM_NAMES = ("drums", "bass", "vocals", "music")
 ENGINE_LABELS = {
     "off": "Off",
-    "dsp": "Built-in (drums / bass / music)",
+    "dsp": "Normal - built-in (drums / bass / music)",
     "demucs": "AI - Demucs (drums / bass / vocals / music)",
 }
 
@@ -29,10 +34,93 @@ _model = None
 _model_lock = threading.Lock()
 
 
+# ------------------------------------------------------------------ AI add-on
+# The app ships without PyTorch. The optional "AI add-on" (PyTorch + Demucs,
+# built for the app's Python) is downloaded on request into the user's
+# profile and appended to sys.path, so one app can do both.
+
+def addon_dir():
+    override = os.environ.get("DJAUTOMIX_AI_ADDON")
+    if override:
+        return override
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "DJAutoMix", "ai_addon")
+
+
+def addon_info():
+    try:
+        with open(os.path.join(addon_dir(), "addon.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def addon_compatible(info=None):
+    info = info or addon_info()
+    return bool(info) and info.get("python") == f"{sys.version_info.major}.{sys.version_info.minor}"
+
+
+def _activate_addon():
+    d = addon_dir()
+    if not addon_compatible():
+        return False
+    if d not in sys.path:
+        sys.path.append(d)          # appended: the app's own numpy/scipy stay first
+        tl = os.path.join(d, "torch", "lib")
+        if os.name == "nt" and os.path.isdir(tl):
+            try:
+                os.add_dll_directory(tl)
+            except Exception:
+                pass
+        importlib.invalidate_caches()
+    return True
+
+
+_activate_addon()
+
+
+def install_addon(zip_path):
+    """Unpack a downloaded add-on zip into place and enable it immediately."""
+    d = addon_dir()
+    tmp = d + ".new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    with zipfile.ZipFile(zip_path) as z:
+        z.extractall(tmp)
+    inner = tmp
+    entries = os.listdir(tmp)
+    if len(entries) == 1 and os.path.isdir(os.path.join(tmp, entries[0])) and \
+            os.path.isfile(os.path.join(tmp, entries[0], "addon.json")):
+        inner = os.path.join(tmp, entries[0])
+    if not os.path.isfile(os.path.join(inner, "addon.json")):
+        raise RuntimeError("The download isn't a DJ AutoMix AI add-on.")
+    info = json.load(open(os.path.join(inner, "addon.json"), encoding="utf-8"))
+    if not addon_compatible(info):
+        raise RuntimeError(f"This add-on was built for Python {info.get('python')}, the app uses "
+                           f"{sys.version_info.major}.{sys.version_info.minor}. Update the app first.")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    shutil.move(inner, d)
+    shutil.rmtree(tmp, ignore_errors=True)
+    _activate_addon()
+    return info
+
+
+def remove_addon():
+    """Delete the add-on. If PyTorch is already loaded, files in use are removed on next start."""
+    d = addon_dir()
+    if d in sys.path:
+        sys.path.remove(d)
+    shutil.rmtree(d, ignore_errors=True)
+    return not os.path.exists(d)
+
+
 def demucs_available():
     import importlib.util
     try:
-        return importlib.util.find_spec("demucs") is not None and importlib.util.find_spec("torch") is not None
+        # look for real modules (a leftover data-only "demucs" folder must not count)
+        return (importlib.util.find_spec("demucs.pretrained") is not None and
+                importlib.util.find_spec("demucs.apply") is not None and
+                importlib.util.find_spec("torch") is not None)
     except Exception:
         return False
 
