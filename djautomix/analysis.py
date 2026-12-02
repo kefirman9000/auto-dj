@@ -11,7 +11,7 @@ import librosa
 import scipy.ndimage
 import scipy.signal
 
-ANALYSIS_VERSION = 7
+ANALYSIS_VERSION = 12
 SR = 22050
 HOP = 512
 
@@ -272,7 +272,8 @@ def finalize(r):
         if highs and sum(h["end_bar"] - h["start_bar"] for h in highs) > 0.8 * r["nbars"]:
             conf *= 0.5   # nearly the whole track looks like one drop
     r["drop_confidence"] = round(conf, 2)
-    r["drop_uncertain"] = conf < 0.5 and not r.get("drop_approved")
+    grid_ok = r.get("downbeat_confidence", 1.0) >= 0.2 or r.get("edited")
+    r["drop_uncertain"] = (conf < 0.5 or not grid_ok) and not r.get("drop_approved")
     return r
 
 
@@ -384,6 +385,111 @@ def _fit_grid(beat_times, oenv, duration):
     return period, t0, stability
 
 
+def _band_env(y, sr, lo_hz, hi_hz, frame=64):
+    """Attack envelope of a frequency band: positive log-energy flux at ~3 ms frames."""
+    import scipy.signal as sg
+    if lo_hz <= 0:
+        sos = sg.butter(4, hi_hz, "lowpass", fs=sr, output="sos")
+    else:
+        sos = sg.butter(4, [lo_hz, hi_hz], "bandpass", fs=sr, output="sos")
+    b = sg.sosfilt(sos, y)
+    n = len(b) // frame
+    e = np.log1p(100 * (b[: n * frame].reshape(n, frame) ** 2).mean(axis=1))
+    d = np.diff(e, prepend=e[0])
+    d[d < 0] = 0
+    return d / (d.max() + 1e-9), frame / sr
+
+
+def refine_phase(y, sr, period, t0):
+    """Shift the grid so beats sit on the actual kick/snare attacks."""
+    lo, fdt = _band_env(y, sr, 0, 150)
+    mid, _ = _band_env(y, sr, 150, 4000)
+    env = lo + mid
+    ft = np.arange(len(env)) * fdt
+    bins = 240
+    ph = (((ft - t0) / period) % 1.0 * bins).astype(int) % bins
+    h = np.bincount(ph, weights=env, minlength=bins)
+    k = np.convolve(np.r_[h[-4:], h, h[:4]], np.hanning(9) / np.hanning(9).sum(), "valid")
+    off = int(np.argmax(k)) / bins
+    if off > 0.5:
+        off -= 1.0
+    if abs(off) <= 0.3:
+        t0 = t0 + off * period
+    return t0 % period
+
+
+def _beat_levels(sig, sr, grid):
+    n = len(grid) - 1
+    v = np.array([np.sqrt(np.mean(sig[int(grid[i] * sr):int(grid[i + 1] * sr)] ** 2) + 1e-12)
+                  for i in range(n)])
+    f = 20 * np.log10(v + 1e-9)
+    return np.maximum(f, f.max() - 40)          # ignore digital silence / fades
+
+
+def change_events(f, max_events=16):
+    """Beats where the arrangement changes, located to the exact beat.
+    Returns [(beat_index, strength_dB)]."""
+    n = len(f)
+    L = np.zeros(n)
+    for i in range(8, n - 8):
+        L[i] = np.median(f[i:i + 8]) - np.median(f[i - 8:i])
+    A = np.abs(L)
+    ev = []
+    for i in np.argsort(-A):
+        if A[i] < 2.5 or len(ev) >= max_events:
+            break
+        if any(abs(i - e) <= 6 for e, _ in ev):
+            continue
+        sgn = np.sign(L[i])
+        # pinpoint: the single biggest step in the right direction nearby
+        best, bi = -1e9, i
+        for j in range(max(1, i - 4), min(n, i + 5)):
+            st = sgn * (np.mean(f[j:j + 2]) - np.mean(f[max(0, j - 2):j]))
+            if st > best:
+                best, bi = st, j
+        ev.append((bi, float(A[i])))
+    return ev
+
+
+def find_downbeat_phase(y, sr, grid, period):
+    """Pick which beat of each group of 4 is the bar start.
+
+    Main cue: arrangement changes (drops, breakdowns, builds) start on bar
+    lines. Tie-breakers: kick on 1, snare/clap (2/4, or 3 in half-time) not on 1."""
+    n = len(grid) - 1
+    if n < 24:
+        return 0
+    import scipy.signal as sg
+    sigs = [y,
+            sg.sosfilt(sg.butter(4, 150, "lowpass", fs=sr, output="sos"), y),
+            sg.sosfilt(sg.butter(4, 4000, "highpass", fs=sr, output="sos"), y)]
+    votes = np.zeros(4)
+    for sig in sigs:
+        f = _beat_levels(sig, sr, grid)
+        for bi, w in change_events(f):
+            if bi < 8 or bi > n - 16:          # fade-ins / fade-outs aren't phrase-aligned
+                continue
+            rise = np.median(f[bi:bi + 8]) - np.median(f[max(0, bi - 8):bi]) > 0
+            votes[bi % 4] += min(w, 12.0) * (1.0 if rise else 0.5)
+    votes = votes / (votes.max() + 1e-9)
+    lo, fdt = _band_env(y, sr, 0, 150)
+    mid, _ = _band_env(y, sr, 150, 4000)
+
+    def at(env):
+        w = max(1, int(0.015 / fdt))
+        return np.array([env[max(0, int(g / fdt) - w):int(g / fdt) + w + 1].max() if int(g / fdt) < len(env) else 0
+                         for g in grid[:n]])
+    kick, snare = at(lo), at(mid) - 0.5 * at(lo)
+    k4 = np.array([kick[p::4].mean() for p in range(4)])
+    s4 = np.array([snare[p::4].mean() for p in range(4)])
+    k4 = (k4 - k4.min()) / (np.ptp(k4) + 1e-9)
+    s4 = (s4 - s4.min()) / (np.ptp(s4) + 1e-9)
+    total = votes + 0.2 * k4 - 0.15 * s4
+    srt = np.sort(total)[::-1]
+    find_downbeat_phase.last_confidence = float(np.clip((srt[0] - srt[1]) / (abs(srt[0]) + 1e-9) * 2, 0, 1))
+    return int(np.argmax(total))
+
+
 def _novelty(F, w):
     """Foote checkerboard-kernel novelty on a self-similarity matrix."""
     n = len(F)
@@ -418,31 +524,19 @@ def analyze(path):
     period, t0, stability = _fit_grid(np.asarray(beats), phase_env, duration)
     grid = np.arange(t0, duration, period)
 
-    # --- downbeat: phase (mod 4) with strongest low-frequency onsets
-    full_on = oenv
-    frame_t = librosa.frames_to_time(np.arange(len(low_on)), sr=sr, hop_length=HOP)
-    lo = np.interp(grid, frame_t, low_on)
-    fu = np.interp(grid, frame_t, full_on)
+    # --- precise beat phase: fold kick/snare attacks onto the grid (~3 ms resolution)
+    t0 = refine_phase(y, sr, period, t0)
+    grid = np.arange(t0, duration, period)
     rms_f = librosa.feature.rms(y=y, hop_length=HOP)[0]
-    rms_at = np.interp(grid, frame_t, rms_f)
-    # energy *change* at each beat (section boundaries land on downbeats)
-    win = max(4, int(round(8)))
-    chg = np.zeros(len(grid))
-    for i in range(len(grid)):
-        a = rms_at[max(0, i - win):i]
-        b = rms_at[i:i + win]
-        if len(a) and len(b):
-            chg[i] = abs(b.mean() - a.mean())
-    scores = []
-    for p in range(4):
-        sel = slice(p, None, 4)
-        scores.append(lo[sel].mean() / (lo.mean() + 1e-9) + 0.5 * fu[sel].mean() / (fu.mean() + 1e-9)
-                      + 2.0 * chg[sel].mean() / (chg.mean() + 1e-9))
-    phase = int(np.argmax(scores))
+    frame_t = librosa.frames_to_time(np.arange(len(low_on)), sr=sr, hop_length=HOP)
+
+    # --- downbeat (which beat of 4 is "1")
+    phase = find_downbeat_phase(y, sr, grid, period)
+    downbeat_conf = getattr(find_downbeat_phase, "last_confidence", 1.0)
     downbeats = grid[phase::4]
     bar_period = 4 * period
     # extend grid backwards so bar 0 is at/just before t=0 for pickups
-    while downbeats[0] - bar_period > -bar_period * 0.5 and downbeats[0] - bar_period >= 0:
+    while downbeats[0] - bar_period >= -0.12 * bar_period:
         downbeats = np.r_[downbeats[0] - bar_period, downbeats]
     bar_times = downbeats
     nbars = len(bar_times) - 1
@@ -450,7 +544,7 @@ def analyze(path):
         raise ValueError("Could not find enough bars")
 
     # --- bar-level features
-    bar_frames = librosa.time_to_frames(bar_times, sr=sr, hop_length=HOP)
+    bar_frames = np.maximum(0, librosa.time_to_frames(bar_times, sr=sr, hop_length=HOP))
     chroma = librosa.feature.chroma_stft(S=np.abs(librosa.stft(y, hop_length=HOP)) ** 2, sr=sr)
     mfcc = librosa.feature.mfcc(S=logS, n_mfcc=14)[1:]
     cent = librosa.feature.spectral_centroid(y=y, sr=sr, hop_length=HOP)
@@ -618,6 +712,7 @@ def analyze(path):
         "period": float(period),
         "beat0": float(t0),
         "tempo_stability": round(stability, 3),
+        "downbeat_confidence": round(downbeat_conf, 2),
         "bar_times": [float(t) for t in bar_times],
         "nbars": int(nbars),
         "sections": sections,

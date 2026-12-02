@@ -347,6 +347,8 @@ class TrackEditor(QDialog):
             state = "<span style='color:#22c55e'>approved ✓</span>" if r.get("drop_approved") else \
                 ("<span style='color:#f59e0b'>not sure ⚠</span>" if r.get("drop_uncertain") else "looks right")
             txt = f"<b>Drop:</b> bar {fd + 1} at {fmt(t)} · confidence {int(conf * 100)}% · {state}"
+        if r.get("downbeat_confidence", 1) < 0.2 and not r.get("edited"):
+            txt += "<br><span style='color:#f59e0b'>Bar 1 is uncertain: turn on Click track and use ◀ beat / beat ▶ until the accent lands on the 1.</span>"
         self.drop_label.setText(txt)
         while self.cand_box.count():
             w = self.cand_box.takeAt(0).widget()
