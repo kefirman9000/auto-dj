@@ -3,7 +3,7 @@ import os
 from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 datas, binaries, hiddenimports = [], [], []
-for pkg in ("librosa", "soundfile", "soxr", "audioread", "lazy_loader", "certifi"):
+for pkg in ("librosa", "soundfile", "soxr", "audioread", "lazy_loader", "certifi", "pedalboard"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

@@ -6,6 +6,12 @@ filter sweeps and the transition / build-up effects.
 import numpy as np
 import scipy.signal as sps
 
+try:  # Rubber Band (studio-quality stretcher) via Spotify's pedalboard
+    import pedalboard as _pb
+    _HAVE_RB = True
+except Exception:
+    _HAVE_RB = False
+
 SR = 44100
 
 
@@ -117,7 +123,11 @@ def render_track_audio(x, tmap, mix_t0, mix_t1, keylock=True, pitch_pts=None):
     n_out = int(round((mix_t1 - mix_t0) * SR))
     if n_out <= 0:
         return np.zeros((0, x.shape[1]), np.float32)
-    if pitch_pts and any(abs(p[1]) > 1e-3 for p in pitch_pts):
+    pitched = bool(pitch_pts) and any(abs(p[1]) > 1e-3 for p in pitch_pts)
+    if keylock or pitched:
+        if not (np.allclose(tmap.spd, 1.0, atol=1e-5) and not pitched) and _HAVE_RB:
+            return _render_rubberband(x, tmap, mix_t0, n_out, pitch_pts if pitched else None)
+    if pitched:
         return _render_pitched(x, tmap, mix_t0, n_out, pitch_pts)
     # constant-speed-1 fast path
     nat0 = tmap.mix_to_nat(mix_t0)
@@ -344,4 +354,80 @@ def _render_pitched(x, tmap, mix_t0, n_out, pitch_pts):
     out = np.empty((n_out, x.shape[1]), np.float32)
     for c in range(x.shape[1]):
         out[:, c] = np.interp(u_out, idx, z[:, c])
+    return out
+
+
+def _render_rubberband(x, tmap, mix_t0, n_out, pitch_pts=None):
+    """High-quality variable tempo + pitch with Rubber Band.
+
+    Rubber Band's own timing wanders a little when the ratio changes, so an
+    extra "pilot" channel of marker clicks is stretched along with the audio;
+    finding those markers in the output gives the exact time mapping, and the
+    result is re-timed so beats land precisely where the time-map says."""
+    pad = 0.75
+    nat0 = float(tmap.mix_to_nat(mix_t0)) - pad
+    nat1 = float(tmap.mix_to_nat(mix_t0 + n_out / SR)) + pad
+    i0, i1 = int(np.floor(nat0 * SR)), int(np.ceil(nat1 * SR))
+    C = x.shape[1]
+    seg = np.zeros((i1 - i0, C + 1), np.float32)
+    a, b = max(0, i0), min(len(x), i1)
+    if b > a:
+        seg[a - i0:b - i0, :C] = x[a:b]
+    n_in = len(seg)
+    nat0 = i0 / SR
+    # pilot markers every 0.25 s of input
+    mark_every = int(0.25 * SR)
+    click = np.hanning(48).astype(np.float32)
+    mpos = np.arange(mark_every // 2, n_in - 64, mark_every)
+    for m in mpos:
+        seg[m:m + 48, C] = click
+    # per-input-sample controls
+    step = 512
+    gi = np.arange(0, n_in + step, step)
+    gt = nat0 + gi / SR
+    spd_g = np.interp(gt, tmap.nat, tmap.spd)
+    if pitch_pts:
+        pts = sorted(pitch_pts)
+        pitch_g = np.interp(tmap.nat_to_mix(gt), [p[0] for p in pts], [p[1] for p in pts])
+    else:
+        pitch_g = np.zeros_like(gt)
+    idx = np.arange(n_in)
+    sf_arg = float(spd_g[0]) if np.ptp(spd_g) < 1e-6 else np.interp(idx, gi, spd_g).astype(np.float64)
+    ps_arg = float(pitch_g[0]) if np.ptp(pitch_g) < 1e-6 else np.interp(idx, gi, pitch_g).astype(np.float64)
+    y = _pb.time_stretch(np.ascontiguousarray(seg.T), float(SR), stretch_factor=sf_arg,
+                         pitch_shift_in_semitones=ps_arg, high_quality=True,
+                         transient_mode="crisp", preserve_formants=False).T
+    # where each marker should be in the mix vs where it actually ended up
+    m_start = float(tmap.nat_to_mix(nat0))
+    m_end = float(tmap.nat_to_mix(nat0 + n_in / SR))
+    scale = len(y) / max(1.0, (m_end - m_start) * SR)
+    target = tmap.nat_to_mix(nat0 + (mpos + 24) / SR)          # mix seconds
+    guess = (target - m_start) * SR * scale                     # output samples
+    pilot = np.abs(y[:, C])
+    env = sps.lfilter([1.0 / 32] * 32, [1.0], pilot)
+    found_out, found_mix = [], []
+    win = int(0.09 * SR)
+    for g, tmix in zip(guess, target):
+        lo, hi = int(max(0, g - win)), int(min(len(env), g + win))
+        if hi - lo < 64:
+            continue
+        k = lo + int(np.argmax(env[lo:hi]))
+        if env[k] > 0.05:
+            found_out.append(k - 16)            # undo the moving-average delay
+            found_mix.append(tmix)
+    t_out = mix_t0 + np.arange(n_out) / SR
+    fo, fm = np.array(found_out, float), np.array(found_mix, float)
+    if len(fo) >= 4 and np.all(np.diff(fo) > 0):
+        src = np.interp(t_out, fm, fo,
+                        left=None, right=None)
+        # linear extrapolation outside the marker span
+        sl = (fo[-1] - fo[0]) / max(1e-9, fm[-1] - fm[0])
+        src = np.where(t_out < fm[0], fo[0] - (fm[0] - t_out) * sl, src)
+        src = np.where(t_out > fm[-1], fo[-1] + (t_out - fm[-1]) * sl, src)
+    else:
+        src = (t_out - m_start) * SR * scale
+    out = np.empty((n_out, C), np.float32)
+    yi = np.arange(len(y))
+    for c in range(C):
+        out[:, c] = np.interp(src, yi, y[:, c], left=0.0, right=0.0)
     return out
