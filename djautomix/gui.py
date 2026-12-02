@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__, APP_NAME
 from .analysis import analyze_cached
-from .planner import Settings, STYLES, STYLE_HELP, FX, FEELS, KEY_MODES, build_plan
+from .planner import Settings, STYLES, STYLE_HELP, FX, FEELS, KEY_MODES, build_plan, snap_targets
 from . import renderer, updater, stems as stem_mod
 from . import analysis as an
 
@@ -136,6 +136,8 @@ class UpdateWorker(QThread):
 # =============================================================== timeline
 class Timeline(QWidget):
     seek = Signal(float)
+    moved = Signal(int, int)          # transition index, A bar where B's anchor should land
+    reset_position = Signal(int)
 
     LANE_H = 58
     TOP = 22
@@ -147,6 +149,10 @@ class Timeline(QWidget):
         self.playhead = None
         self.setMinimumHeight(self.TOP + 2 * self.LANE_H + 40)
         self.setMouseTracking(True)
+        self.block_rects = []         # (track index, QRectF)
+        self.drag = None
+        self.ghost = None
+        self.snap_fn = None
 
     def set_plan(self, plan):
         self.plan = plan
@@ -170,9 +176,59 @@ class Timeline(QWidget):
         self.playhead = t
         self.update()
 
+    def _block_at(self, pos):
+        for i, r in reversed(self.block_rects):
+            if r.contains(pos):
+                return i
+        return None
+
     def mousePressEvent(self, e):
-        if self.plan:
+        if not self.plan:
+            return
+        i = self._block_at(e.position())
+        if e.button() == Qt.RightButton and i:
+            m = QMenu(self)
+            tr = self.plan["transitions"][i - 1]
+            a = m.addAction("Reset position (automatic)")
+            a.setEnabled(bool(tr.get("user_placed")))
+            a.triggered.connect(lambda: self.reset_position.emit(i - 1))
+            m.exec(e.globalPosition().toPoint())
+            return
+        if e.button() == Qt.LeftButton and i and self.snap_fn:
+            self.drag = {"i": i, "x0": e.position().x(), "anchor0": self.plan["transitions"][i - 1]["mix_anchor"],
+                         "moved": False}
+            self.setCursor(Qt.ClosedHandCursor)
+            return
+        self.seek.emit(max(0.0, (e.position().x() - 10) / self.pps))
+
+    def mouseMoveEvent(self, e):
+        if self.drag:
+            dx = e.position().x() - self.drag["x0"]
+            if abs(dx) > 3:
+                self.drag["moved"] = True
+            if self.drag["moved"]:
+                d = self.drag
+                free = bool(e.modifiers() & Qt.ShiftModifier)
+                snap = self.snap_fn(d["i"] - 1, d["anchor0"] + dx / self.pps, free)
+                self.ghost = (d["i"], snap["mix_time"] - d["anchor0"], snap)
+                self.update()
+            return
+        if self.plan and self._block_at(e.position()):
+            self.setCursor(Qt.OpenHandCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+
+    def mouseReleaseEvent(self, e):
+        if not self.drag:
+            return
+        d, g = self.drag, self.ghost
+        self.drag, self.ghost = None, None
+        self.setCursor(Qt.OpenHandCursor)
+        if d["moved"] and g:
+            self.moved.emit(d["i"] - 1, g[2]["a_bar"])
+        elif not d["moved"]:
             self.seek.emit(max(0.0, (e.position().x() - 10) / self.pps))
+        self.update()
 
     def wheelEvent(self, e):
         if e.modifiers() & Qt.ControlModifier and self.plan:
@@ -218,6 +274,9 @@ class Timeline(QWidget):
             tm = P["tmap"]
             tr = P["track"]
             x0, x1 = self.x(P["mix_start_play"]), self.x(P["mix_end"])
+            if i == 0:
+                self.block_rects = []
+            self.block_rects.append((i, QRectF(x0, y0, x1 - x0, h)))
             p.fillRect(QRectF(x0, y0, x1 - x0, h), QColor("#1f2430"))
             for s in tr["sections"]:
                 a, b = max(s["start"], P["play_from"]), min(s["end"], P["play_to"])
@@ -272,6 +331,25 @@ class Timeline(QWidget):
             p.drawLine(QPointF(x, self.TOP), QPointF(x, fy + 14))
             p.setPen(QColor("#fbbf24"))
             p.drawText(QPointF(x + 3, fy + 28), tr["label"])
+        # drag ghost: where the song will sit, and what lines up
+        if self.ghost:
+            gi, off, snap = self.ghost
+            P = plan["tracks"][gi]
+            lane = gi % 2
+            y0 = self.TOP + lane * self.LANE_H + 4
+            x0, x1 = self.x(P["mix_start_play"] + off), self.x(P["mix_end"] + off)
+            p.fillRect(QRectF(x0, y0, x1 - x0, self.LANE_H - 8), QColor(34, 197, 94, 45))
+            p.setPen(QPen(QColor("#22c55e"), 2, Qt.DashLine))
+            p.drawRect(QRectF(x0, y0, x1 - x0, self.LANE_H - 8))
+            ax = self.x(snap["mix_time"])
+            p.drawLine(QPointF(ax, self.TOP), QPointF(ax, self.TOP + 2 * self.LANE_H))
+            lab = snap["label"]
+            fm = p.fontMetrics()
+            w = fm.horizontalAdvance(lab) + 12
+            bx = min(ax + 6, self.width() - w - 4)
+            p.fillRect(QRectF(bx, self.TOP + 2, w, 18), QColor(20, 83, 45, 235))
+            p.setPen(QColor("#bbf7d0"))
+            p.drawText(QPointF(bx + 6, self.TOP + 15), lab)
         if self.playhead is not None:
             x = self.x(self.playhead)
             p.setPen(QPen(QColor("#f43f5e"), 2))
@@ -374,13 +452,17 @@ class MainWindow(QMainWindow):
         tll = QVBoxLayout(tlw)
         tll.setContentsMargins(0, 0, 0, 0)
         legend = QHBoxLayout()
-        legend.addWidget(QLabel("<b>Mix timeline</b> <span style='color:#7b8494'>(click to seek · Ctrl+wheel to zoom)</span>"))
+        legend.addWidget(QLabel("<b>Mix timeline</b> <span style='color:#7b8494'>(click to seek · drag a song to re-align it, "
+                                "Shift = no snapping · Ctrl+wheel to zoom)</span>"))
         legend.addStretch()
         for k in ("Intro", "Build", "Drop", "Breakdown", "Verse", "Outro"):
             legend.addWidget(QLabel(f"<span style='color:{SECTION_COLORS[k]}'>■</span> {k}"))
         tll.addLayout(legend)
         self.timeline = Timeline()
         self.timeline.seek.connect(self.seek_to)
+        self.timeline.snap_fn = lambda i, t, free: snap_targets(self.plan, i, t, free)
+        self.timeline.moved.connect(self._song_moved)
+        self.timeline.reset_position.connect(self._reset_position)
         self.scroll = QScrollArea()
         self.scroll.setWidget(self.timeline)
         self.scroll.setWidgetResizable(False)
@@ -979,9 +1061,25 @@ class MainWindow(QMainWindow):
                 note += f" · intro looped {t['loop'][1]}×{t['loop'][0]} bars"
             if t.get("key_note"):
                 note += f" · key: {t['key_note']}"
+            if t.get("user_placed"):
+                note = "📌 placed by you · " + note
             self.ttable.setItem(r, 5, QTableWidgetItem(note))
         self.ttable.resizeColumnsToContents()
         self.ttable.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+
+    def _song_moved(self, i, a_bar):
+        t = self.plan["transitions"][i]
+        key = (t["from_path"], t["to_path"])
+        self.overrides.setdefault(key, {})["a_bar"] = int(a_bar)
+        self.status.setText(f"Moved: {t['to']} now lines up at {t['from']} bar {a_bar + 1}. "
+                            "Right-click it to go back to automatic.")
+        self.replan()
+
+    def _reset_position(self, i):
+        t = self.plan["transitions"][i]
+        ov = self.overrides.get((t["from_path"], t["to_path"]), {})
+        ov.pop("a_bar", None)
+        self.replan()
 
     def set_override(self, key, field, value):
         ov = self.overrides.setdefault(key, {})

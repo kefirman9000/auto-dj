@@ -63,6 +63,8 @@ Separation only runs around transitions.
 - Double-click any song to open the editor: waveform with beat grid and energy curve, BPM ×2/÷2/×1.5/×⅔, "bar 1 starts at playhead", ±beat/±10 ms nudges, a click track to check the grid, draggable section edges, right-click to relabel/split/merge/set the drop. Corrections are saved per file.
 - **↺ Reset** menu: reset settings, clear transition overrides, or clear all corrections.
 
+**Drag to re-align:** drag a song left/right on the timeline to choose where it comes in. While dragging, a ghost shows where it will sit and what lines up ("B's drop lands right after A's drop", "...on the start of A's drop (double drop)", "...on A's breakdown"). It snaps to the previous song's section boundaries and the 4-bar phrase grid (hold **Shift** for any bar). Songs after it follow along. Right-click a moved song → *Reset position* to go back to automatic.
+
 **Live playback:** **▶ Play mix** mixes on the fly from the playhead (a few seconds ahead of what you hear), with no waiting for a full render. Click the timeline to jump, use **⏮ / ⏭** to hop between transitions, and change any setting while listening: it applies right away. Live preview uses the fast built-in stems; **Export** renders the full-quality mix (with AI stems if chosen).
 
 **Housekeeping:** no preview files are written. Leftover temp files are cleaned automatically, and **↺ Reset → Clean up temporary files** / **Clear analysis cache** free space on demand.

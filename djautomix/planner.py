@@ -473,6 +473,8 @@ class Planner:
         geo = self._geometry(style, fx, A, B, T)
         if geo.get("roll") and beatmatched and not geo["pre"]:
             geo["pre"] = int(geo["roll"])
+        if ov.get("a_bar") is not None:
+            geo = self._apply_position(geo, int(ov["a_bar"]), A, B)
         a_anchor, b_anchor, pre, post = geo["a_anchor"], geo["b_anchor"], geo["pre"], geo["post"]
         tA = bar_time(a, a_anchor)
         tB = bar_time(B, b_anchor)
@@ -679,11 +681,36 @@ class Planner:
               "tempo": round(T, 2), "slide": bool(slide and abs(s_out - s_in) > 1e-9),
               "mix_anchor": Tm, "mix_start": min(T0, Tm - geo.get("fx_bars", 0) * mixbar),
               "mix_end": max(T1, a_mix_end, Tm), "a_bar": a_anchor, "b_bar": b_anchor,
-              "loop": loop, "key_note": key_note,
+              "loop": loop, "key_note": key_note, "user_placed": bool(geo.get("user_placed")),
+              "b_anchor_label": next((sec["label"] for sec in B["sections"] if sec["start_bar"] == b_anchor), "bar"),
               "allowed_styles": allowed, "allowed_fx": STYLE_FX[style]}
         return tr, bplan, evs
 
     # ..................................................................
+    def _apply_position(self, g, a_bar, A, B):
+        """User dragged the next song: B's anchor (usually its drop) lands on A's bar a_bar."""
+        a = A["track"]
+        entry = time_to_bar(a, A["in_end"])
+        g = dict(g)
+        a_bar = int(np.clip(a_bar, entry + 4, a["nbars"]))
+        g["a_anchor"] = a_bar
+        room = max(0, a_bar - entry - 4)
+        if g.get("pre", 0) > room:
+            g["pre"] = room
+            loop = g.get("loop")
+            if loop:
+                lb, reps = loop
+                reps = max(0, (room - g["b_anchor"]) // lb)
+                g["loop"] = (lb, reps) if reps else None
+                g["pre"] = g["b_anchor"] + lb * reps if reps else min(room, g["b_anchor"])
+        if "swap" in g:
+            g["swap"] = max(1, min(g["swap"], max(1, g["pre"] // 2)))
+        if "fx_bars" in g:
+            g["fx_bars"] = max(1, min(g["fx_bars"], a_bar - entry - 1))
+        g["post"] = int(min(g.get("post", 0), max(0, a["nbars"] - a_bar)))
+        g["user_placed"] = True
+        return g
+
     def _geometry(self, style, fx, A, B, T):
         """Return anchor bars (A bar == B bar in the mix), pre (bars B plays
         before the anchor), post (bars A plays after the anchor)."""
@@ -820,3 +847,44 @@ class Planner:
 
 def build_plan(tracks, settings):
     return Planner(tracks, settings).plan()
+
+
+def snap_targets(plan, i, mix_anchor_new, free=False):
+    """Where can transition i's anchor (B's drop) land on song A near the dragged position?
+
+    Returns dict(a_bar, mix_time, label). Snaps strongly to A's section
+    starts/ends (within 4 bars), otherwise to the 4-bar phrase grid (or any bar
+    when free=True)."""
+    A = plan["tracks"][i]
+    a = A["track"]
+    tr = plan["transitions"][i]
+    nat = float(A["tmap"].mix_to_nat(mix_anchor_new))
+    bar_p = 4 * a["period"]
+    fbar = (nat - a["bar_times"][0]) / bar_p
+    entry = time_to_bar(a, A["in_end"])
+    lo, hi = entry + 4, a["nbars"]
+    fbar = float(np.clip(fbar, lo, hi))
+    what = "B's " + tr.get("b_anchor_label", "drop").lower()
+    cands = []
+    for k, sec in enumerate(a["sections"]):
+        nm = sec["label"].lower()
+        cands.append((sec["start_bar"], f"{what} lands on the start of A's {nm}"
+                      + (" (double drop)" if sec["label"] in HIGH and "drop" in what else "")))
+        if sec["label"] in HIGH:
+            cands.append((sec["end_bar"], f"{what} lands right after A's drop"))
+    cands.append((a["nbars"], f"{what} lands at the end of A"))
+    best = None
+    if not free:
+        for b, lab in cands:
+            if lo <= b <= hi and abs(b - fbar) <= 4:
+                d = abs(b - fbar)
+                if best is None or d < best[0]:
+                    best = (d, b, lab)
+    if best is None:
+        step = 1 if free else 4
+        b = int(round(fbar / step) * step)
+        b = int(np.clip(b, lo, hi))
+        best = (0, b, f"{what} lands on A's bar {b + 1}")
+    _, b, lab = best
+    t = float(A["tmap"].nat_to_mix(bar_time(a, b)))
+    return {"a_bar": int(b), "mix_time": t, "label": lab}
