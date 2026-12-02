@@ -324,16 +324,18 @@ class Planner:
         return style, fx
 
     def _next_drop(self, A):
-        """The drop after the one currently playing (one-drop-per-song exit point)."""
+        """The next *real* drop after the one currently playing: it must come
+        after a breakdown/build of 8+ bars, and the song must have played for
+        a while (~75 s or 32 bars, whichever is longer) before we leave it."""
         a = A["track"]
         entry = time_to_bar(a, A["in_end"])
+        bar_s = 4 * a["period"] / A["mult"] / max(1e-6, A["speed_pts"][-1][1])
+        min_bars = max(32, int(75.0 / bar_s))
         hs = [h for h in highs(a) if h["end_bar"] > entry + 4]
-        if len(hs) < 2:
-            return None
-        nd = hs[1]
-        if nd["start_bar"] - entry < self.s.min_play_bars // 2:
-            return None
-        return nd
+        for prev, h in zip(hs, hs[1:]):
+            if h["start_bar"] - prev["end_bar"] >= 8 and h["start_bar"] - entry >= min_bars:
+                return h
+        return None
 
     def _valid_styles(self, A, B, beatmatched):
         a, b = A["track"], B
