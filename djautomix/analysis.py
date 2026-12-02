@@ -724,3 +724,99 @@ def analyze(path):
         "avg_energy": round(float(np.mean(be)), 3),
         **key,
     }
+
+
+# ----------------------------------------------------------------- smart drop picking
+class BeatLevels:
+    """Per-beat loudness (full band + bass) on a given grid, for snapping clicks."""
+
+    def __init__(self, y, sr, b0, period):
+        import scipy.signal as sg
+        self.sr, self.b0, self.period = sr, b0, period
+        y_low = sg.sosfilt(sg.butter(4, 150, "lowpass", fs=sr, output="sos"), y)
+        self.k0 = -int(np.ceil(b0 / period))                 # first beat index (may be < 0)
+        n = int((len(y) / sr - b0) / period)
+        self.ks = np.arange(self.k0, n)
+
+        def lev(sig):
+            out = np.empty(len(self.ks))
+            for i, k in enumerate(self.ks):
+                a = int(max(0, (b0 + k * period) * sr))
+                b = int(max(a + 1, (b0 + (k + 1) * period) * sr))
+                seg = sig[a:b]
+                out[i] = 20 * np.log10(np.sqrt(np.mean(seg ** 2)) + 1e-7) if len(seg) else -140
+            return np.maximum(out, out.max() - 45)
+        self.full, self.low = lev(y), lev(y_low)
+
+    def beat_time(self, k):
+        return self.b0 + k * self.period
+
+    def rise(self, k):
+        """How much louder the music gets starting at beat k (dB, positive = drop-like)."""
+        i = k - self.k0
+        if i < 2 or i + 2 > len(self.ks):
+            return 0.0
+        F, L = self.full, self.low
+        # the beat itself vs the two before it: sharp, so the beat just before a drop scores low
+        # must be louder than the beat right before AND the two before it, so neither
+        # the beat after the drop nor a loud fill just before it looks like the start
+        s_full = min(F[i] - F[i - 1], F[i] - F[max(0, i - 2):i].mean())
+        s_low = min(L[i] - L[i - 1], L[i] - L[max(0, i - 2):i].mean())
+        l_full = F[i:i + 8].mean() - F[max(0, i - 8):i].mean()
+        return 0.5 * s_full + 0.5 * s_low + 0.3 * l_full
+
+
+def smart_drop_pick(levels, t_click, bar0_time, window_bars=2.25):
+    """Where does the drop the user clicked near actually start?
+
+    Looks at every beat within ~2 bars of the click and scores: how strongly
+    the energy/bass jumps there, whether it is a bar line (and phrase start),
+    and how close it is to the click. Returns dict(bar, time, on_bar,
+    shift_beats, rise_db, reason)."""
+    per = levels.period
+    bar_p = 4 * per
+    kc = int(round((t_click - levels.b0) / per))
+    win = int(round(window_bars * 4))
+    ks = [k for k in range(kc - win, kc + win + 1) if levels.k0 + 2 <= k < levels.ks[-1] - 2]
+    if not ks:
+        b = int(round((t_click - bar0_time) / bar_p))
+        return {"bar": max(0, b), "time": bar0_time + max(0, b) * bar_p, "on_bar": True,
+                "shift_beats": 0, "rise_db": 0.0, "reason": "nearest bar"}
+    down_k = int(round((bar0_time - levels.b0) / per))       # a beat index that is a bar line
+
+    def bar_of(k):
+        return int(round((levels.beat_time(k) - bar0_time) / bar_p))
+
+    rises = np.array([levels.rise(k) for k in ks])
+    rmax = max(1e-6, rises.max())
+    best, best_s = None, -1e9
+    best_bar, best_bar_s = None, -1e9
+    for k, r in zip(ks, rises):
+        on_bar = (k - down_k) % 4 == 0
+        prox = np.exp(-0.5 * ((levels.beat_time(k) - t_click) / (1.25 * per * 2)) ** 2)
+        sc = max(0.0, r) / rmax + 0.45 * prox
+        if on_bar:
+            b = bar_of(k)
+            sc_bar = sc + 0.25 + (0.12 if b % 4 == 0 else 0) + (0.06 if b % 8 == 0 else 0)
+            if sc_bar > best_bar_s:
+                best_bar, best_bar_s = (k, r), sc_bar
+            sc = sc_bar
+        if sc > best_s:
+            best, best_s = (k, r), sc
+    k, r = best
+    if rises.max() < 1.5:
+        # no clear jump nearby: trust the click, snap to the nearest bar line
+        b = max(0, int(round((t_click - bar0_time) / bar_p)))
+        return {"bar": b, "time": bar0_time + b * bar_p, "on_bar": True, "shift_beats": 0,
+                "rise_db": float(rises.max()), "reason": "no clear energy jump nearby, nearest bar"}
+    on_bar = (k - down_k) % 4 == 0
+    kb, rb = best_bar
+    if not on_bar and r > 1.15 * max(rb, 0.5) and r >= 3.0:
+        # the drop really starts on another beat: the bar grid is probably shifted
+        shift = (k - down_k) % 4
+        shift = shift - 4 if shift > 2 else shift
+        return {"bar": bar_of(kb), "time": levels.beat_time(k), "on_bar": False, "shift_beats": int(shift),
+                "beat_k": int(k), "rise_db": float(r), "bar_alt": bar_of(kb),
+                "reason": f"energy jumps {r:.0f} dB on a beat that isn't bar 1"}
+    return {"bar": bar_of(kb), "time": levels.beat_time(kb), "on_bar": True, "shift_beats": 0,
+            "rise_db": float(rb), "reason": f"energy jumps {rb:.0f} dB here"}

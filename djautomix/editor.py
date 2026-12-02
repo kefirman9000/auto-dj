@@ -30,6 +30,8 @@ def fmt(t):
 
 class WaveCanvas(QWidget):
     seek = Signal(float)
+    pick = Signal(float)                     # click while in "pick drop" mode
+    hover = Signal(float)
     boundary_moved = Signal(int, int)        # section index, new start bar
     context = Signal(float, QPointF)         # time, global pos
 
@@ -42,6 +44,8 @@ class WaveCanvas(QWidget):
         self.playhead = 0.0
         self.candidates = []
         self.drag = None
+        self.pick_mode = False
+        self.ghost = None                    # (time, label) preview of where a pick will snap
         self.setMouseTracking(True)
         self.setMinimumHeight(260)
         self._resize()
@@ -89,6 +93,9 @@ class WaveCanvas(QWidget):
         if e.button() == Qt.RightButton:
             self.context.emit(self.t(x), e.globalPosition())
             return
+        if self.pick_mode:
+            self.pick.emit(self.t(x))
+            return
         if y <= STRIP_H:
             b = self._boundary_near(x)
             if b is not None:
@@ -102,7 +109,16 @@ class WaveCanvas(QWidget):
             self.drag_x = x
             self.update()
             return
+        if self.pick_mode:
+            self.setCursor(Qt.CrossCursor)
+            self.hover.emit(self.t(x))
+            return
         self.setCursor(Qt.SizeHorCursor if y <= STRIP_H and self._boundary_near(x) is not None else Qt.ArrowCursor)
+
+    def leaveEvent(self, e):
+        if self.ghost is not None:
+            self.ghost = None
+            self.update()
 
     def mouseReleaseEvent(self, e):
         if self.drag is not None:
@@ -191,6 +207,14 @@ class WaveCanvas(QWidget):
             p.setPen(QPen(QColor("#ef4444"), 2))
             p.drawLine(QPointF(x, STRIP_H), QPointF(x, h))
             p.drawText(QPointF(x + 3, h - 16), "DROP" + (" ✓" if r.get("drop_approved") else ""))
+        if self.ghost is not None:
+            gt, glabel = self.ghost
+            gx = self.x(gt)
+            p.setPen(QPen(QColor("#22c55e"), 2, Qt.DashLine))
+            p.drawLine(QPointF(gx, 0), QPointF(gx, h))
+            p.fillRect(QRectF(gx + 4, STRIP_H + 20, 9 + 7 * len(glabel), 18), QColor(20, 83, 45, 220))
+            p.setPen(QColor("#bbf7d0"))
+            p.drawText(QPointF(gx + 8, STRIP_H + 33), glabel)
         if self.drag is not None and hasattr(self, "drag_x"):
             p.setPen(QPen(QColor("white"), 2, Qt.DashLine))
             p.drawLine(QPointF(self.drag_x, 0), QPointF(self.drag_x, h))
@@ -229,6 +253,8 @@ class TrackEditor(QDialog):
     # ------------------------------------------------------------ data
     def _load_wave(self):
         y, _ = librosa.load(self.path, sr=WAVE_SR, mono=True)
+        self.wave_y = y
+        self._levels = None
         self.duration = len(y) / WAVE_SR
         hop = 64
         n = len(y) // hop
@@ -297,8 +323,14 @@ class TrackEditor(QDialog):
         self.cand_box = QHBoxLayout()
         dl.addLayout(self.cand_box)
         dl.addStretch()
-        b = QPushButton("Set drop at playhead")
-        b.clicked.connect(lambda: self._set_drop(self.canvas.bar_at(self.canvas.playhead)))
+        self.btn_pick = QPushButton("🎯 Pick drop")
+        self.btn_pick.setCheckable(True)
+        self.btn_pick.setToolTip("Click roughly where the drop hits - it snaps to the beat where the music actually drops")
+        self.btn_pick.toggled.connect(self._pick_mode)
+        dl.addWidget(self.btn_pick)
+        b = QPushButton("Drop near playhead")
+        b.setToolTip("Find the drop within ~2 bars of the playhead")
+        b.clicked.connect(lambda: self._smart_drop(self.canvas.playhead))
         dl.addWidget(b)
         self.btn_approve = QPushButton("✓ Approve drop")
         self.btn_approve.setObjectName("primary")
@@ -308,6 +340,8 @@ class TrackEditor(QDialog):
 
         self.canvas = WaveCanvas(self.peaks, self.duration)
         self.canvas.seek.connect(self.seek)
+        self.canvas.pick.connect(self._smart_drop)
+        self.canvas.hover.connect(self._hover_pick)
         self.canvas.boundary_moved.connect(self._move_boundary)
         self.canvas.context.connect(self._context_menu)
         self.scroll = QScrollArea()
@@ -432,7 +466,9 @@ class TrackEditor(QDialog):
             a = m.addAction("Remove this section's start (merge into previous)")
             a.triggered.connect(lambda: self._merge(i - 1))
         m.addSeparator()
-        a = m.addAction(f"★ The drop starts here (bar {bar + 1})")
+        a = m.addAction("★ The drop is around here (snap to it)")
+        a.triggered.connect(lambda: self._smart_drop(t))
+        a = m.addAction(f"Drop starts exactly at bar {bar + 1}")
         a.triggered.connect(lambda: self._set_drop(bar))
         m.exec(gpos.toPoint())
 
@@ -459,6 +495,68 @@ class TrackEditor(QDialog):
         self.state["sections"] = [[s["start_bar"], s["label"]] for s in r["sections"]]
         self.state["approved"] = True
         self._changed()
+
+    # ---- smart drop picking
+    def _beat_levels(self):
+        key = (round(self.res["beat0"], 5) if "beat0" in self.res else None, round(self.res["period"], 6),
+               round(self.res["bar_times"][0], 5))
+        if self._levels is None or self._levels[0] != key:
+            b0 = self.res["bar_times"][0] % self.res["period"]
+            self._levels = (key, an.BeatLevels(self.wave_y, WAVE_SR, b0, self.res["period"]))
+        return self._levels[1]
+
+    def _pick_mode(self, on):
+        self.canvas.pick_mode = on
+        if not on:
+            self.canvas.ghost = None
+            self.canvas.setCursor(Qt.ArrowCursor)
+        self.canvas.update()
+        self.pick_hint(on)
+
+    def pick_hint(self, on):
+        if on:
+            self.drop_label.setText("<b>🎯 Click near the drop</b> - anywhere within ~2 bars is fine; "
+                                    "it snaps to where the music actually drops.")
+        else:
+            self._update_drop_panel()
+
+    def _hover_pick(self, t):
+        pk = an.smart_drop_pick(self._beat_levels(), t, self.res["bar_times"][0])
+        label = f"drop → bar {pk['bar'] + 1}" if pk["on_bar"] else f"drop → beat {pk['shift_beats']:+d} (fix grid?)"
+        self.canvas.ghost = (pk["time"], label)
+        self.canvas.update()
+
+    def _smart_drop(self, t):
+        pk = an.smart_drop_pick(self._beat_levels(), t, self.res["bar_times"][0])
+        if self.btn_pick.isChecked():
+            self.btn_pick.setChecked(False)
+        self.canvas.ghost = None
+        if not pk["on_bar"]:
+            beats = pk["shift_beats"]
+            msg = (f"The drop near there starts {abs(beats)} beat{'s' if abs(beats) != 1 else ''} "
+                   f"{'after' if beats > 0 else 'before'} a bar line - the bar grid is probably shifted.\n\n"
+                   "Shift the grid so the drop lands on beat 1? (Recommended - keeps mixes on the beat.)")
+            ans = QMessageBox.question(self, "Drop", msg, QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+            if ans == QMessageBox.Cancel:
+                return
+            if ans == QMessageBox.Yes:
+                self._shift_grid_to(pk["time"])
+                bar = self.canvas.bar_at(pk["time"])
+                self._set_drop(bar)
+                self._after_pick(bar, "grid shifted so the drop is on beat 1")
+                return
+            bar = pk.get("bar_alt", pk["bar"])
+        else:
+            bar = pk["bar"]
+        self._set_drop(bar)
+        self._after_pick(bar, pk["reason"])
+
+    def _after_pick(self, bar, reason):
+        t = self.res["bar_times"][bar] if bar < len(self.res["bar_times"]) else 0
+        self._update_drop_panel()
+        self.drop_label.setText(self.drop_label.text() + f"<br><span style='color:#22c55e'>Snapped to bar {bar + 1} "
+                                f"({reason}). Playing from 2 bars before…</span>")
+        self._audition(t)
 
     def _approve(self):
         if self.res.get("first_drop_bar") is None:

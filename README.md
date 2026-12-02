@@ -56,6 +56,7 @@ Separation only runs around transitions.
 
 **Fix the analysis / approve drops**
 - Songs where the app isn't sure about the drop are marked **⚠ Check drop**. Click **Review drops** to step through them: listen to the candidates, then approve or pick one (or set it at the playhead).
+- **Smart drop picking:** click **🎯 Pick drop** (or right-click → *The drop is around here*) and click roughly where the drop hits, anywhere within ~2 bars. A green marker previews where it'll snap. The app finds the beat where the energy and bass actually jump, prefers bar/phrase starts, and plays it back so you can hear it. If the drop clearly starts on a beat that isn't bar 1, it offers to shift the bar grid to match.
 - Double-click any song to open the editor: waveform with beat grid and energy curve, BPM ×2/÷2/×1.5/×⅔, "bar 1 starts at playhead", ±beat/±10 ms nudges, a click track to check the grid, draggable section edges, right-click to relabel/split/merge/set the drop. Corrections are saved per file.
 - **↺ Reset** menu: reset settings, clear transition overrides, or clear all corrections.
 

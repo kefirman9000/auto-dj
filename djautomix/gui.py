@@ -38,6 +38,7 @@ QHeaderView::section { background: #20242b; color: #9aa4b2; border: none; paddin
 QPushButton { background: #262b33; border: 1px solid #343a44; border-radius: 5px; padding: 6px 12px; }
 QPushButton:hover { background: #2f3540; }
 QPushButton:disabled { color: #666; }
+QPushButton:checked { background: #15803d; border-color: #22c55e; }
 QPushButton#primary { background: #2563eb; border-color: #2563eb; font-weight: bold; }
 QPushButton#primary:hover { background: #3b74f0; }
 QComboBox, QSpinBox, QDoubleSpinBox { background: #20242b; border: 1px solid #343a44; border-radius: 4px; padding: 2px 6px; }
