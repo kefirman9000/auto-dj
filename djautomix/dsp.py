@@ -265,7 +265,7 @@ def fx_rewind(src_before, n):
     point (the last sample is where the needle starts going backwards)."""
     t = np.linspace(0, 1, n)
     # stop briefly then spin back, accelerating
-    speed = np.where(t < 0.08, 1 - t / 0.08, -(((t - 0.08) / 0.92) ** 0.6) * 5.0)
+    speed = np.where(t < 0.08, 1 - t / 0.08, -((np.clip(t - 0.08, 0, None) / 0.92) ** 0.6) * 5.0)
     pos = len(src_before) - 1 + np.cumsum(speed)
     pos = np.clip(pos, 0, len(src_before) - 1)
     idx = np.arange(len(src_before))
