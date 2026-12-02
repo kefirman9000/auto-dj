@@ -6,6 +6,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -29,13 +30,15 @@ def app_dir():
 def _open(url, timeout=20):
     req = urllib.request.Request(url, headers={"User-Agent": "DJAutoMix-updater",
                                                "Accept": "application/vnd.github+json"})
-    ctx = ssl.create_default_context()
     try:
+        # system certificate store first (Windows cert store / corporate proxies)
+        return urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context())
+    except urllib.error.URLError as e:
+        if not isinstance(getattr(e, "reason", None), ssl.SSLError):
+            raise
         import certifi
         ctx = ssl.create_default_context(cafile=certifi.where())
-    except Exception:
-        pass
-    return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
 
 
 def check():
