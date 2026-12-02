@@ -11,7 +11,7 @@ import librosa
 import scipy.ndimage
 import scipy.signal
 
-ANALYSIS_VERSION = 12
+ANALYSIS_VERSION = 16
 SR = 22050
 HOP = 512
 
@@ -630,9 +630,15 @@ def analyze(path):
     energy = norm(np.array([bar_energy[a:b].mean() for a, b in pairs]))
     n = len(energy)
     labels = ["Verse"] * n
+    # absolute check: a drop must be (nearly) as loud as the loudest part of the
+    # song - a quiet intro must not make a medium section look like a drop
+    loud_ref = float(np.sort(R_db)[int(len(R_db) * 0.7):].mean())
+    sec_db = np.array([R_db[a:b].mean() for a, b in pairs])
     for k in range(n):
-        if energy[k] >= 0.75:
+        if energy[k] >= 0.75 and sec_db[k] >= loud_ref - 4.5:
             labels[k] = "Drop"
+    if "Drop" not in labels and n:
+        labels[int(np.argmax(sec_db))] = "Drop"
     highs = [k for k in range(n) if labels[k] == "Drop"]
     first_hi = highs[0] if highs else n
     last_hi = highs[-1] if highs else -1
@@ -674,6 +680,33 @@ def analyze(path):
             merged_labels.append(labels[k])
             merged_edges.append(edges[k + 1])
     edges, labels = merged_edges, merged_labels
+    # a "drop" that starts with a clearly quieter run-up: split the run-up off as Build
+    new_edges, new_labels = [edges[0]], []
+    for k, (a, b) in enumerate(zip(edges[:-1], edges[1:])):
+        if labels[k] == "Drop" and b - a >= 12:
+            best_j, best_gain = None, 0.0
+            for j in range(a + 4, min(b - 8, a + 40) + 1):
+                gain = R_db[j:j + 8].mean() - R_db[a:j].mean()
+                gain *= 1.15 if (j - a) % 4 == 0 else 1.0
+                if gain > best_gain:
+                    best_j, best_gain = j, gain
+            if best_j is not None and best_gain >= 3.0:
+                new_labels += ["Build", "Drop"]
+                new_edges += [best_j, b]
+                continue
+        new_labels.append(labels[k])
+        new_edges.append(b)
+    me, ml = [new_edges[0]], []
+    for k, l in enumerate(new_labels):
+        if ml and l == ml[-1]:
+            me[-1] = new_edges[k + 1]
+        else:
+            ml.append(l)
+            me.append(new_edges[k + 1])
+    edges, labels = me, ml
+    n = len(labels)
+    # (run after merging so a drop split across phrases is judged as one)
+
     energy = [bar_energy[a:b].mean() for a, b in zip(edges[:-1], edges[1:])]
     energy = list(norm(np.array(energy))) if len(energy) > 1 else [1.0]
 

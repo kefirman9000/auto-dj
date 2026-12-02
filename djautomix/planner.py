@@ -486,28 +486,28 @@ class Planner:
         Ae, Be = A["env"], bplan["env"]
 
         stems = s.stems != "off"
-        if style == "blend":
+        if style in ("blend", "build_blend"):
+            # DJ-style blend (not a crossfade): B's channel comes up on the phrase
+            # with its bass cut, both tracks ride together, bass swap on the
+            # phrase, and A only leaves over the last stretch.
             Ts = Tm - geo["swap"] * mixbar
-            Be["hi"] += curve(T0, Ts, 0.0, 1.0, "in")
-            Be["lo"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
-            Ae["lo"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
-            Ae["hi"] += curve(Ts, Tm, 1.0, 0.0, "out")
-        elif style == "build_blend":
-            Ts = Tm - geo["swap"] * mixbar
+            up = T0 + min(2 * mixbar, 0.25 * (Ts - T0))        # B fader up over ~2 bars
+            a_out = Ts + 0.5 * (Tm - Ts)                       # A holds, then leaves
+            ride = 0.85                                        # both up: trim a little so it doesn't get louder
             if stems:
+                Be["music"] += curve(T0, up, 0.0, ride, "in") + [(Ts, ride), (Ts + beat, 1.0)]
+                Be["drums"] += curve(T0, up, 0.0, 0.6, "in") + [(Ts - beat * 0.5, 0.6), (Ts + beat * 0.5, 1.0)]
+                Be["bass"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
+                Be["vocals"] += [(Ts, 0.0)] + curve(Ts, a_out + beat * 2, 0.0, 1.0, "in")[1:]
                 Ae["drums"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
                 Ae["bass"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
-                Ae["vocals"] += curve(T0, Ts, 1.0, 0.0, "out")
-                Ae["music"] += curve(T0, Tm, 1.0, 0.0, "out")
-                Be["music"] += curve(T0, Ts, 0.0, 1.0, "in")
-                Be["drums"] += curve(T0, Ts, 0.0, 0.4, "in") + [(Ts + beat * 0.5, 1.0)]
-                Be["bass"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
-                Be["vocals"] += [(Ts, 0.0)] + curve(Ts, Tm, 0.0, 1.0, "in")[1:]
+                Ae["vocals"] += curve(Ts - 2 * mixbar, Ts, 1.0, 0.0, "out")
+                Ae["music"] += [(up, 1.0), (up + mixbar, ride), (a_out, ride)] + curve(a_out, Tm, ride, 0.0, "out")[1:]
             else:
-                Ae["hi"] += curve(T0, Tm, 1.0, 0.0, "out")
-                Ae["lo"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
-                Be["hi"] += curve(T0, Ts, 0.0, 1.0, "in")
+                Be["hi"] += curve(T0, up, 0.0, ride, "in") + [(Ts, ride), (Ts + beat, 1.0)]
                 Be["lo"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
+                Ae["lo"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
+                Ae["hi"] += [(up, 1.0), (up + mixbar, ride), (a_out, ride)] + curve(a_out, Tm, ride, 0.0, "out")[1:]
         elif style == "fade":
             Ae["vol"] += curve(Tm, T1, 1.0, 0.0, "out")
             Be["vol"] += curve(Tm, Tm + (T1 - Tm) * 0.7, 0.0, 1.0, "in")
