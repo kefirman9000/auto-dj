@@ -378,7 +378,7 @@ class Planner:
                 de = min(de, h["start_bar"] + cap)
         else:
             ds, de = entry, entry + 32
-        de = int(min(a["nbars"], max(de, ds + 8)))
+        de = int(min(a["nbars"], max(de, ds + 8, entry + 16)))   # at least 16 bars on its own
         return ds, de
 
     def _next_drop(self, A):
@@ -407,6 +407,8 @@ class Planner:
             # one drop per song: leave right after this song's drop
             if beatmatched and bh and bh[0]["start_bar"] >= 4:
                 return {"build_blend"}
+            if beatmatched:
+                return {"blend"}            # B has no run-up: long blend over A's post-drop
             return ok
         nd = self._next_drop(A)
         if beatmatched and nd is not None and bh and bh[0]["start_bar"] >= 8:
@@ -737,8 +739,12 @@ class Planner:
             # B enters at bar 0 (or later if its intro is longer than the blend)
             b_anchor = max(intro, L)
             pre = L
-            a_anchor = min(a["outro_start_bar"] + max(0, pre - 8), a["nbars"])
-            a_anchor = max(a_anchor, min(a["nbars"], need + pre))
+            if s.drops_per_song == "one":
+                _ds, de = self._drop_exit(A)
+                a_anchor = int(min(a["nbars"], de + pre))
+            else:
+                a_anchor = min(a["outro_start_bar"] + max(0, pre - 8), a["nbars"])
+                a_anchor = max(a_anchor, min(a["nbars"], need + pre))
             pre = max(8, min(pre, a_anchor - entry - 4, b_anchor))
             pre = 4 * (pre // 4)
             # bass swap where B's drop arrives if that's inside the blend, else midway
