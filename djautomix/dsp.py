@@ -1,0 +1,315 @@
+"""
+DSP building blocks: tempo time-maps, variable-speed WSOLA time stretching
+(keylock), variable-speed resampling (vinyl mode), band splitting,
+filter sweeps and the transition / build-up effects.
+"""
+import numpy as np
+import scipy.signal as sps
+
+SR = 44100
+
+
+# ======================================================== tempo time-map
+class TimeMap:
+    """Maps a track's native time to mix time for a piecewise-linear
+    playback-speed profile defined over native time.
+
+    speed > 1 plays faster (shorter in the mix)."""
+
+    STEP = 0.01  # seconds of native time per integration step
+
+    def __init__(self, play_from, mix_start, points, end):
+        self.play_from = float(play_from)
+        self.mix_start = float(mix_start)
+        self.points = sorted((float(t), float(s)) for t, s in points)
+        self.end = float(end)
+        self._build()
+
+    def _build(self):
+        n = max(2, int((self.end - self.play_from) / self.STEP) + 2)
+        self.nat = self.play_from + np.arange(n) * self.STEP
+        ts = [p[0] for p in self.points]
+        ss = [p[1] for p in self.points]
+        self.spd = np.interp(self.nat, ts, ss)
+        inv = 1.0 / self.spd
+        cum = np.concatenate([[0.0], np.cumsum((inv[1:] + inv[:-1]) * 0.5 * self.STEP)])
+        self.mix = self.mix_start + cum
+
+    def speed_at(self, t_nat):
+        return float(np.interp(t_nat, [p[0] for p in self.points], [p[1] for p in self.points]))
+
+    def nat_to_mix(self, t_nat):
+        t_nat = np.asarray(t_nat, float)
+        out = np.interp(t_nat, self.nat, self.mix)
+        # linear extrapolation past the integrated range
+        hi = t_nat > self.nat[-1]
+        if np.any(hi):
+            out = np.where(hi, self.mix[-1] + (t_nat - self.nat[-1]) / self.spd[-1], out)
+        lo = t_nat < self.nat[0]
+        if np.any(lo):
+            out = np.where(lo, self.mix[0] - (self.nat[0] - t_nat) / self.spd[0], out)
+        return out if out.ndim else float(out)
+
+    def mix_to_nat(self, t_mix):
+        t_mix = np.asarray(t_mix, float)
+        out = np.interp(t_mix, self.mix, self.nat)
+        hi = t_mix > self.mix[-1]
+        if np.any(hi):
+            out = np.where(hi, self.nat[-1] + (t_mix - self.mix[-1]) * self.spd[-1], out)
+        lo = t_mix < self.mix[0]
+        if np.any(lo):
+            out = np.where(lo, self.nat[0] - (self.mix[0] - t_mix) * self.spd[0], out)
+        return out if out.ndim else float(out)
+
+    def with_points(self, points):
+        return TimeMap(self.play_from, self.mix_start, points, self.end)
+
+
+# ======================================================== time stretching
+def wsola(x, in_pos, n_out, frame=2048, tol=512):
+    """Variable-rate WSOLA.
+
+    x       : (N, C) float32 input
+    in_pos  : function(k_out_frame_start_sample) -> desired input sample position
+              given as an array of desired input positions for each output hop
+    n_out   : number of output samples
+    """
+    hop = frame // 2
+    win = np.hanning(frame + 1)[:frame].astype(np.float32)  # periodic hann, sums to 1 at 50%
+    n_frames = int(np.ceil(n_out / hop)) + 1
+    N, C = x.shape
+    pad = frame + tol * 2
+    xp = np.concatenate([np.zeros((pad, C), np.float32), x, np.zeros((pad, C), np.float32)])
+    mono = xp.mean(axis=1)
+    out = np.zeros((n_frames * hop + frame, C), np.float32)
+    desired = np.asarray(in_pos, float)
+    prev = int(round(desired[0])) + pad
+    for k in range(n_frames):
+        target = int(round(desired[min(k, len(desired) - 1)])) + pad
+        if k == 0:
+            pos = target
+        else:
+            # natural continuation of previous frame
+            nat = prev + hop
+            lo = max(0, target - tol)
+            hi = min(len(xp) - frame, target + tol)
+            if hi <= lo:
+                pos = max(0, min(len(xp) - frame, target))
+            else:
+                ref = mono[nat:nat + hop]
+                seg = mono[lo:hi + hop]
+                if len(ref) == hop and len(seg) >= hop and np.any(ref):
+                    c = sps.correlate(seg, ref, mode="valid", method="fft")
+                    pos = lo + int(np.argmax(c))
+                else:
+                    pos = target
+        pos = max(0, min(len(xp) - frame, pos))
+        out[k * hop:k * hop + frame] += xp[pos:pos + frame] * win[:, None]
+        prev = pos
+    return out[:n_out]
+
+
+def render_track_audio(x, tmap, mix_t0, mix_t1, keylock=True):
+    """Render native audio x (N,C) for mix-time range [mix_t0, mix_t1)
+    following the track's time-map. Returns (n, C)."""
+    n_out = int(round((mix_t1 - mix_t0) * SR))
+    if n_out <= 0:
+        return np.zeros((0, x.shape[1]), np.float32)
+    # constant-speed-1 fast path
+    nat0 = tmap.mix_to_nat(mix_t0)
+    spds = tmap.spd
+    if np.allclose(spds, 1.0, atol=1e-5):
+        s = int(round(nat0 * SR))
+        seg = np.zeros((n_out, x.shape[1]), np.float32)
+        a, b = max(0, s), min(len(x), s + n_out)
+        if b > a:
+            seg[a - s:b - s] = x[a:b]
+        return seg
+    if keylock:
+        hop = 1024
+        lead = hop  # pre-roll so the first output samples get full overlap
+        n_frames = int(np.ceil((n_out + lead) / hop)) + 2
+        tm = (mix_t0 - lead / SR) + np.arange(n_frames) * hop / SR
+        pos = tmap.mix_to_nat(tm) * SR
+        return wsola(x, pos, n_out + lead)[lead:]
+    # vinyl: variable-rate resampling (pitch follows speed)
+    tm = mix_t0 + np.arange(n_out) / SR
+    pos = tmap.mix_to_nat(tm) * SR
+    out = np.zeros((n_out, x.shape[1]), np.float32)
+    idx = np.arange(len(x))
+    for c in range(x.shape[1]):
+        out[:, c] = np.interp(pos, idx, x[:, c], left=0, right=0)
+    return out
+
+
+# ======================================================== filters
+_SOS_CACHE = {}
+
+
+def _sos(kind, fc, order=2):
+    key = (kind, int(fc), order)
+    s = _SOS_CACHE.get(key)
+    if s is None:
+        fc = float(np.clip(fc, 20, SR / 2 - 200))
+        s = sps.butter(order, fc, btype="lowpass" if kind == "lp" else "highpass", fs=SR, output="sos")
+        _SOS_CACHE[key] = s
+    return s
+
+
+def split_bands(x, fc=180.0):
+    sos = sps.butter(4, fc, btype="lowpass", fs=SR, output="sos")
+    low = sps.sosfiltfilt(sos, x, axis=0).astype(np.float32)
+    return low, (x - low).astype(np.float32)
+
+
+def filter_sweep(x, kind, freqs, block=512):
+    """Time-varying 2nd-order filter. freqs: per-sample cutoff array (len(x))."""
+    out = np.empty_like(x)
+    zi = None
+    n = len(x)
+    for s in range(0, n, block):
+        e = min(n, s + block)
+        fc = float(np.exp(np.mean(np.log(np.maximum(freqs[s:e], 20)))))
+        # quantise to limit cache size
+        fc = float(np.exp(np.round(np.log(fc) * 40) / 40))
+        sos = _sos(kind, fc)
+        if zi is None:
+            zi = np.zeros((sos.shape[0], 2, x.shape[1]))
+        out[s:e], zi = sps.sosfilt(sos, x[s:e], axis=0, zi=zi)
+    return out
+
+
+def fade(n, kind="in", curve="lin"):
+    t = np.linspace(0, 1, n, dtype=np.float32)
+    if curve == "pow":
+        t = np.sin(t * np.pi / 2)
+    return t if kind == "in" else t[::-1]
+
+
+# ======================================================== effects
+rng = np.random.default_rng(7)
+
+
+def fx_riser(n, beat):
+    """White-noise riser with rising band-pass and swelling level."""
+    noise = rng.standard_normal((n, 2)).astype(np.float32) * 0.25
+    t = np.linspace(0, 1, n)
+    freqs = 300 * (12000 / 300) ** (t ** 1.6)
+    y = filter_sweep(noise, "hp", freqs * 0.5)
+    y = filter_sweep(y, "lp", np.minimum(freqs * 2.5, 18000))
+    env = (t ** 2.2)[:, None].astype(np.float32)
+    return y * env * 0.9
+
+
+def _snare_hit(n, pitch=1.0):
+    t = np.arange(n) / SR
+    body = np.sin(2 * np.pi * 185 * pitch * t) * np.exp(-t * 35)
+    noise = rng.standard_normal(n) * np.exp(-t * 22)
+    s = (0.45 * body + 0.6 * noise).astype(np.float32)
+    s = sps.sosfilt(sps.butter(2, 900, "hp", fs=SR, output="sos"), s).astype(np.float32)
+    return s
+
+
+def fx_snare_roll(n, beat):
+    """Accelerating snare roll: 1/4 -> 1/8 -> 1/16 -> 1/32 with crescendo."""
+    out = np.zeros((n, 2), np.float32)
+    total = n / SR
+    t = 0.0
+    while t < total:
+        frac = t / total
+        if frac < 0.5:
+            step = beat
+        elif frac < 0.75:
+            step = beat / 2
+        elif frac < 0.9:
+            step = beat / 4
+        else:
+            step = beat / 8
+        s = int(t * SR)
+        L = min(int(SR * 0.25), n - s)
+        if L > 0:
+            hit = _snare_hit(L, 1.0 + frac * 0.6) * (0.25 + 0.75 * frac ** 1.5)
+            out[s:s + L, 0] += hit
+            out[s:s + L, 1] += hit
+        t += step
+    return out * 0.8
+
+
+def fx_stutter(src, n, beat):
+    """Beat-repeat roll. src: audio starting at the stutter region start."""
+    out = np.zeros((n, src.shape[1]), np.float32)
+    total = n / SR
+    plan = [(0.5, 1.0), (0.75, 0.5), (0.875, 0.25), (0.9375, 0.125), (1.01, 0.0625)]
+    t = 0.0
+    while t < total - 1e-6:
+        frac = t / total
+        div = next(d for lim, d in plan if frac < lim)
+        L = max(32, int(beat * div * SR))
+        s = int(t * SR)
+        seg = src[:L].copy()
+        if len(seg) < L:
+            seg = np.pad(seg, ((0, L - len(seg)), (0, 0)))
+        f = min(64, L // 4)
+        seg[:f] *= fade(f, "in")[:, None]
+        seg[-f:] *= fade(f, "out")[:, None]
+        e = min(n, s + L)
+        out[s:e] += seg[:e - s]
+        t += beat * div
+    tt = np.linspace(0, 1, n)
+    out = filter_sweep(out, "hp", 30 * (800 / 30) ** tt)
+    return out * (0.85 + 0.3 * tt[:, None]).astype(np.float32)
+
+
+def fx_rewind(src_before, n):
+    """Vinyl rewind / backspin. src_before: audio leading up to the rewind
+    point (the last sample is where the needle starts going backwards)."""
+    t = np.linspace(0, 1, n)
+    # stop briefly then spin back, accelerating
+    speed = np.where(t < 0.08, 1 - t / 0.08, -(((t - 0.08) / 0.92) ** 0.6) * 5.0)
+    pos = len(src_before) - 1 + np.cumsum(speed)
+    pos = np.clip(pos, 0, len(src_before) - 1)
+    idx = np.arange(len(src_before))
+    out = np.stack([np.interp(pos, idx, src_before[:, c]) for c in range(src_before.shape[1])], axis=1)
+    env = np.ones(n)
+    k = int(n * 0.65)
+    env[k:] = np.linspace(1, 0, n - k) ** 1.5
+    out = out * env[:, None]
+    out = filter_sweep(out.astype(np.float32), "hp", np.full(n, 120.0))
+    return out.astype(np.float32)
+
+
+def fx_brake(src_after, n):
+    """Tape stop / turntable brake: speed decays from 1 to 0."""
+    t = np.linspace(0, 1, n)
+    speed = (1 - t) ** 1.3
+    pos = np.cumsum(speed)
+    pos = np.clip(pos, 0, len(src_after) - 1)
+    idx = np.arange(len(src_after))
+    out = np.stack([np.interp(pos, idx, src_after[:, c]) for c in range(src_after.shape[1])], axis=1)
+    env = np.ones(n)
+    k = int(n * 0.8)
+    env[k:] = np.linspace(1, 0, n - k)
+    return (out * env[:, None]).astype(np.float32)
+
+
+def fx_echo(src, n, beat, delay_beats=0.75, feedback=0.55):
+    """Echo-out tail generated from the last slice of audio."""
+    out = np.zeros((n, src.shape[1]), np.float32)
+    d = int(beat * delay_beats * SR)
+    rep = src.copy()
+    k = 1
+    g = feedback
+    while k * d < n and g > 0.02:
+        s = k * d
+        e = min(n, s + len(rep))
+        rep = filter_sweep(rep, "hp", np.full(len(rep), 150.0 * (1.5 ** k)))
+        # ping-pong
+        r = rep[:e - s] * g
+        if k % 2:
+            r = r * np.array([1.0, 0.55], np.float32)
+        else:
+            r = r * np.array([0.55, 1.0], np.float32)
+        out[s:e] += r
+        g *= feedback
+        k += 1
+    return out

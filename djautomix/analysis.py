@@ -1,0 +1,408 @@
+"""
+Track analysis: tempo, beat grid, downbeats, bars, key, loudness and
+musical section detection (intro / verse / build / drop / breakdown / outro).
+"""
+import hashlib
+import json
+import os
+
+import numpy as np
+import librosa
+import scipy.ndimage
+import scipy.signal
+
+ANALYSIS_VERSION = 7
+SR = 22050
+HOP = 512
+
+CACHE_DIR = os.path.join(os.path.expanduser("~"), ".djautomix_cache")
+
+KEY_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+# Krumhansl-Schmuckler key profiles
+MAJOR_PROFILE = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+MINOR_PROFILE = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+# Camelot wheel numbers, indexed by pitch class
+CAMELOT_MAJOR = {0: 8, 7: 9, 2: 10, 9: 11, 4: 12, 11: 1, 6: 2, 1: 3, 8: 4, 3: 5, 10: 6, 5: 7}
+CAMELOT_MINOR = {9: 8, 4: 9, 11: 10, 6: 11, 1: 12, 8: 1, 3: 2, 10: 3, 5: 4, 0: 5, 7: 6, 2: 7}
+
+HIGH_LABELS = ("Drop", "Chorus")
+
+
+# ----------------------------------------------------------------- caching
+def _cache_path(path):
+    st = os.stat(path)
+    key = f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}|{ANALYSIS_VERSION}"
+    return os.path.join(CACHE_DIR, hashlib.sha1(key.encode()).hexdigest() + ".json")
+
+
+def analyze_cached(path, use_cache=True):
+    cp = _cache_path(path)
+    if use_cache and os.path.exists(cp):
+        try:
+            with open(cp, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    res = analyze(path)
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(cp, "w", encoding="utf-8") as f:
+            json.dump(res, f)
+    except Exception:
+        pass
+    return res
+
+
+# ----------------------------------------------------------------- helpers
+def camelot(pc, mode):
+    if mode == "major":
+        return f"{CAMELOT_MAJOR[pc]}B"
+    return f"{CAMELOT_MINOR[pc]}A"
+
+
+def detect_key(y, sr):
+    y_h = librosa.effects.harmonic(y, margin=2.0)
+    chroma = librosa.feature.chroma_cqt(y=y_h, sr=sr, hop_length=HOP * 4)
+    prof = chroma.mean(axis=1)
+    prof = (prof - prof.mean()) / (prof.std() + 1e-9)
+    best = (-2, 0, "major")
+    for pc in range(12):
+        for mode, p in (("major", MAJOR_PROFILE), ("minor", MINOR_PROFILE)):
+            ref = np.roll(p, pc)
+            ref = (ref - ref.mean()) / ref.std()
+            c = float(np.corrcoef(prof, ref)[0, 1])
+            if c > best[0]:
+                best = (c, pc, mode)
+    _, pc, mode = best
+    return {"key": KEY_NAMES[pc] + ("m" if mode == "minor" else ""),
+            "pc": pc, "mode": mode, "camelot": camelot(pc, mode),
+            "key_confidence": round(best[0], 3)}
+
+
+TEMPO_MIN, TEMPO_MAX = 89.5, 189.5   # DJ convention: 70 -> 140 (dubstep), 87 -> 174 (DnB)
+
+
+def choose_tempo(bpm0, env):
+    """Resolve octave / triplet errors. Each candidate is scored by how
+    periodic the onset envelope is at 1, 2, 4 and 8 beats of that tempo
+    (true tempos have strong beat, half-bar and bar periodicity)."""
+    fps = SR / HOP
+    n = len(env)
+    e = env - env.mean()
+    ac = np.fft.irfft(np.abs(np.fft.rfft(e, 2 * n)) ** 2)[:n]
+    ac = ac / (ac[0] + 1e-9)
+
+    def at(lag_s):
+        l = lag_s * fps
+        i = int(round(l))
+        if i + 2 >= n:
+            return 0.0
+        return float(ac[max(1, i - 2):i + 3].max())
+
+    cands = set()
+    for k in (1, 2, 0.5, 1.5, 2 / 3, 4 / 3, 3 / 4, 3, 1 / 3):
+        b = bpm0 * k
+        while b < TEMPO_MIN:
+            b *= 2
+        while b >= TEMPO_MAX:
+            b /= 2
+        cands.add(round(b, 3))
+    best, best_s = bpm0, -1e9
+    for b in sorted(cands):
+        p = 60.0 / b
+        sc = 1.0 * at(p) + 1.0 * at(2 * p) + 1.5 * at(4 * p) + 1.0 * at(8 * p) + 0.5 * at(16 * p)
+        if sc > best_s:
+            best, best_s = b, sc
+    return best
+
+
+def _fit_grid(beat_times, oenv, duration):
+    """Fit a constant-tempo beat grid to tracked beats and refine its phase
+    against the onset envelope. Returns (period, t0, stability)."""
+    if len(beat_times) < 8:
+        return 0.5, 0.0, 0.0
+    period = float(np.median(np.diff(beat_times)))
+    bpm = choose_tempo(60.0 / period, oenv)
+    # Comb search: find (period, phase) maximising onset strength on the grid.
+    frame_t = librosa.frames_to_time(np.arange(len(oenv)), sr=SR, hop_length=HOP)
+    env = oenv / (oenv.max() + 1e-9)
+
+    def search(bpms, nph):
+        best = (-1.0, bpm, 0.0)
+        for b in bpms:
+            p = 60.0 / b
+            n = int((duration - p) / p)
+            if n < 4:
+                continue
+            ks = np.arange(n) * p
+            phases = np.linspace(0, p, nph, endpoint=False)
+            G = phases[:, None] + ks[None, :]
+            sc = np.interp(G, frame_t, env).mean(axis=1)
+            i = int(np.argmax(sc))
+            if sc[i] > best[0]:
+                best = (float(sc[i]), float(b), float(phases[i]))
+        return best
+
+    _, b1, _ = search(np.arange(bpm * 0.97, bpm * 1.03, 0.05), 48)
+    _, b2, ph = search(np.arange(b1 - 0.1, b1 + 0.1, 0.005), 160)
+    # snap to a "nice" tempo when very close (most produced music is integer BPM)
+    if abs(b2 - round(b2)) < 0.06:
+        _, b2, ph = search([float(round(b2))], 400)
+    elif abs(b2 * 2 - round(b2 * 2)) < 0.03:
+        _, b2, ph = search([round(b2 * 2) / 2], 400)
+    period = 60.0 / b2
+    t0 = ph % period
+    grid = np.arange(t0, duration, period)
+    if len(grid):
+        d = np.abs(beat_times[:, None] - grid[None, :]).min(axis=1)
+        stability = float((d < 0.05).mean())
+    else:
+        stability = 0.0
+    return period, t0, stability
+
+
+def _novelty(F, w):
+    """Foote checkerboard-kernel novelty on a self-similarity matrix."""
+    n = len(F)
+    Fn = F / (np.linalg.norm(F, axis=1, keepdims=True) + 1e-9)
+    S = Fn @ Fn.T
+    g = np.exp(-0.5 * (np.linspace(-1.5, 1.5, 2 * w) ** 2))
+    K = np.outer(g, g) * np.outer(np.r_[-np.ones(w), np.ones(w)], np.r_[-np.ones(w), np.ones(w)])
+    Sp = np.pad(S, w, mode="edge")
+    nov = np.zeros(n)
+    for i in range(n):
+        nov[i] = (Sp[i:i + 2 * w, i:i + 2 * w] * K).sum()
+    nov = np.maximum(nov, 0)
+    return nov / (nov.max() + 1e-9)
+
+
+# ----------------------------------------------------------------- main
+def analyze(path):
+    y, sr = librosa.load(path, sr=SR, mono=True)
+    duration = len(y) / sr
+    if duration < 10:
+        raise ValueError("Track is too short (< 10 s)")
+
+    # --- tempo + beat grid
+    S = librosa.feature.melspectrogram(y=y, sr=sr, hop_length=HOP, n_mels=64, fmax=8000)
+    logS = librosa.power_to_db(S)
+    oenv = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP, aggregate=np.median)
+    low_on = librosa.onset.onset_strength(S=logS[:10], sr=sr, hop_length=HOP)
+    m = min(len(oenv), len(low_on))
+    phase_env = oenv[:m] / (oenv.max() + 1e-9) + 1.5 * low_on[:m] / (low_on.max() + 1e-9)
+    _, beats = librosa.beat.beat_track(onset_envelope=phase_env, sr=sr, hop_length=HOP,
+                                       start_bpm=124, tightness=120, units="time")
+    period, t0, stability = _fit_grid(np.asarray(beats), phase_env, duration)
+    grid = np.arange(t0, duration, period)
+
+    # --- downbeat: phase (mod 4) with strongest low-frequency onsets
+    full_on = oenv
+    frame_t = librosa.frames_to_time(np.arange(len(low_on)), sr=sr, hop_length=HOP)
+    lo = np.interp(grid, frame_t, low_on)
+    fu = np.interp(grid, frame_t, full_on)
+    rms_f = librosa.feature.rms(y=y, hop_length=HOP)[0]
+    rms_at = np.interp(grid, frame_t, rms_f)
+    # energy *change* at each beat (section boundaries land on downbeats)
+    win = max(4, int(round(8)))
+    chg = np.zeros(len(grid))
+    for i in range(len(grid)):
+        a = rms_at[max(0, i - win):i]
+        b = rms_at[i:i + win]
+        if len(a) and len(b):
+            chg[i] = abs(b.mean() - a.mean())
+    scores = []
+    for p in range(4):
+        sel = slice(p, None, 4)
+        scores.append(lo[sel].mean() / (lo.mean() + 1e-9) + 0.5 * fu[sel].mean() / (fu.mean() + 1e-9)
+                      + 2.0 * chg[sel].mean() / (chg.mean() + 1e-9))
+    phase = int(np.argmax(scores))
+    downbeats = grid[phase::4]
+    bar_period = 4 * period
+    # extend grid backwards so bar 0 is at/just before t=0 for pickups
+    while downbeats[0] - bar_period > -bar_period * 0.5 and downbeats[0] - bar_period >= 0:
+        downbeats = np.r_[downbeats[0] - bar_period, downbeats]
+    bar_times = downbeats
+    nbars = len(bar_times) - 1
+    if nbars < 8:
+        raise ValueError("Could not find enough bars")
+
+    # --- bar-level features
+    bar_frames = librosa.time_to_frames(bar_times, sr=sr, hop_length=HOP)
+    chroma = librosa.feature.chroma_stft(S=np.abs(librosa.stft(y, hop_length=HOP)) ** 2, sr=sr)
+    mfcc = librosa.feature.mfcc(S=logS, n_mfcc=14)[1:]
+    cent = librosa.feature.spectral_centroid(y=y, sr=sr, hop_length=HOP)
+    low_e = S[:8].sum(axis=0, keepdims=True)
+    Hm, _Pm = librosa.decompose.hpss(S, margin=1.5)
+    harm_hi = Hm[8:].sum(axis=0, keepdims=True)      # sustained melodic / vocal content
+    harm_lo = Hm[:8].sum(axis=0, keepdims=True)      # sustained bassline
+    T = min(chroma.shape[1], mfcc.shape[1], rms_f.shape[0], cent.shape[1], low_e.shape[1], Hm.shape[1])
+
+    def sync(M):
+        return librosa.util.sync(M[:, :T], bar_frames, aggregate=np.mean, pad=False)[:, :nbars]
+
+    C = sync(chroma)
+    M = sync(mfcc)
+    R = sync(rms_f[None, :])[0]
+    CE = sync(cent)[0]
+    LE = sync(low_e)[0]
+    HH = sync(harm_hi)[0]
+    HL = sync(harm_lo)[0]
+    band_db = sync(logS)                               # (64, nbars)
+    fullness = (band_db > (band_db.max(axis=1, keepdims=True) - 18)).mean(axis=0)
+
+    R_db = librosa.amplitude_to_db(R + 1e-6)
+    def z(X):
+        X = np.atleast_2d(X)
+        return ((X.T - X.mean(axis=1)) / (X.std(axis=1) + 1e-9))
+    F = np.hstack([z(C) * 0.8, z(M) * 1.0, z(R_db) * 2.0, z(np.log(LE + 1e-9)) * 1.5, z(CE) * 0.7])
+
+    nov = _novelty(F, w=4) if nbars >= 12 else np.zeros(nbars)
+    # energy jump novelty
+    ej = np.zeros(nbars)
+    for i in range(2, nbars - 1):
+        ej[i] = abs(R_db[i:i + 2].mean() - R_db[i - 2:i].mean())
+    ej = ej / (ej.max() + 1e-9)
+    def norm(v):
+        v = np.asarray(v, float)
+        return (v - v.min()) / (v.max() - v.min() + 1e-9)
+    bar_energy = (0.30 * norm(R_db) + 0.25 * norm(np.log(HH + 1e-9)) +
+                  0.25 * norm(np.log(HL + 1e-9)) + 0.20 * norm(fullness))
+    # arrangement-energy change points (4-bar windows, robust to 1-bar fills)
+    ej4 = np.zeros(nbars)
+    for i in range(4, nbars - 3):
+        ej4[i] = abs(np.median(bar_energy[i:i + 4]) - np.median(bar_energy[i - 4:i]))
+    ej4 = ej4 / (ej4.max() + 1e-9)
+    novelty = 0.45 * nov + 0.2 * ej + 0.35 * ej4
+
+    # --- peak picking + phrase snapping
+    thresh = novelty.mean() + 0.35 * novelty.std()
+    peaks = [i for i in range(2, nbars - 2)
+             if novelty[i] >= thresh and novelty[i] == novelty[max(0, i - 2):i + 3].max()]
+    bounds = []
+    for p in peaks:
+        cands = [(novelty[c] * (1.25 if c % 4 == 0 else 1.0) * (1.15 if c % 8 == 0 else 1.0), c)
+                 for c in range(max(1, p - 1), min(nbars - 1, p + 2))]
+        bounds.append(max(cands)[1])
+    bounds = sorted(set(bounds))
+    # enforce minimum section length of 4 bars (keep the stronger boundary)
+    cleaned = []
+    for b in bounds:
+        if cleaned and b - cleaned[-1] < 4:
+            if novelty[b] > novelty[cleaned[-1]]:
+                cleaned[-1] = b
+        else:
+            cleaned.append(b)
+    cleaned = [b for b in cleaned if b >= 4 and nbars - b >= 4]
+    edges = [0] + cleaned + [nbars]
+
+    # split overly long sections at strongest internal phrase boundary
+    changed = True
+    while changed:
+        changed = False
+        for k in range(len(edges) - 1):
+            a, b = edges[k], edges[k + 1]
+            if b - a > 40:
+                inner = [c for c in range(a + 8, b - 7) if c % 8 == 0] or [a + (b - a) // 2]
+                c = max(inner, key=lambda c: novelty[c])
+                edges.insert(k + 1, c)
+                changed = True
+                break
+
+    # --- label sections
+    pairs = list(zip(edges[:-1], edges[1:]))
+    energy = norm(np.array([bar_energy[a:b].mean() for a, b in pairs]))
+    n = len(energy)
+    labels = ["Verse"] * n
+    for k in range(n):
+        if energy[k] >= 0.75:
+            labels[k] = "Drop"
+    highs = [k for k in range(n) if labels[k] == "Drop"]
+    first_hi = highs[0] if highs else n
+    last_hi = highs[-1] if highs else -1
+    # leading sections -> intro (+ build right before the first drop)
+    for k in range(first_hi):
+        labels[k] = "Intro"
+    if first_hi >= 2 or (first_hi == 1 and edges[1] > 16):
+        k = first_hi - 1
+        a, b = pairs[k]
+        r = bar_energy[a:b]
+        slope = np.polyfit(np.arange(len(r)), r, 1)[0] if len(r) > 1 else 0
+        if first_hi >= 2 or slope > 0.01:
+            labels[k] = "Build"
+    # trailing sections -> outro
+    for k in range(last_hi + 1, n):
+        labels[k] = "Outro"
+    # middle sections
+    for k in range(first_hi + 1, last_hi):
+        if labels[k] == "Drop":
+            continue
+        if energy[k] < 0.45:
+            labels[k] = "Breakdown"
+        if labels[k + 1] == "Drop":
+            a, b = pairs[k]
+            r = bar_energy[a:b]
+            slope = np.polyfit(np.arange(len(r)), r, 1)[0] if len(r) > 1 else 0
+            if slope > 0.01 or (b - a) <= 8 or labels[k] == "Verse":
+                labels[k] = "Build"
+    # tracks without strong contrast (e.g. pop): call high sections Chorus
+    if np.ptp([bar_energy[a:b].mean() for a, b in pairs]) < 0.25:
+        labels = ["Chorus" if l == "Drop" else l for l in labels]
+
+    # merge neighbouring sections with the same label (e.g. a long drop split in phrases)
+    merged_edges, merged_labels = [edges[0]], []
+    for k in range(n):
+        if merged_labels and labels[k] == merged_labels[-1]:
+            merged_edges[-1] = edges[k + 1]
+        else:
+            merged_labels.append(labels[k])
+            merged_edges.append(edges[k + 1])
+    edges, labels = merged_edges, merged_labels
+    energy = [bar_energy[a:b].mean() for a, b in zip(edges[:-1], edges[1:])]
+    energy = list(norm(np.array(energy))) if len(energy) > 1 else [1.0]
+
+    sections = []
+    for k, (a, b) in enumerate(zip(edges[:-1], edges[1:])):
+        sections.append({"start_bar": int(a), "end_bar": int(b), "start": float(bar_times[a]),
+                         "end": float(bar_times[b]), "label": labels[k],
+                         "energy": round(float(energy[k]), 3)})
+
+    # --- key points for mixing
+    intro_bars = 0
+    for s in sections:
+        if s["label"] not in ("Intro", "Build"):
+            intro_bars = s["start_bar"]
+            break
+    first_drop_bar = next((s["start_bar"] for s in sections if s["label"] in HIGH_LABELS), None)
+    outro_start_bar = nbars
+    for s in reversed(sections):
+        if s["label"] != "Outro":
+            outro_start_bar = s["end_bar"]
+            break
+
+    # loudness: rms of the loudest 30% of bars
+    loud = np.sort(R_db)[int(len(R_db) * 0.7):]
+    loudness_db = float(loud.mean())
+
+    key = detect_key(y, sr)
+    title = os.path.splitext(os.path.basename(path))[0]
+    be = bar_energy
+    return {
+        "version": ANALYSIS_VERSION,
+        "path": os.path.abspath(path),
+        "title": title,
+        "duration": float(duration),
+        "bpm": round(60.0 / period, 2),
+        "period": float(period),
+        "beat0": float(t0),
+        "tempo_stability": round(stability, 3),
+        "bar_times": [float(t) for t in bar_times],
+        "nbars": int(nbars),
+        "sections": sections,
+        "intro_bars": int(intro_bars),
+        "first_drop_bar": first_drop_bar,
+        "outro_start_bar": int(outro_start_bar),
+        "loudness_db": round(loudness_db, 2),
+        "bar_energy": [round(float(v), 3) for v in be],
+        "avg_energy": round(float(np.mean(be)), 3),
+        **key,
+    }

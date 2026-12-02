@@ -1,0 +1,880 @@
+"""DJ AutoMix - drag-and-drop automatic DJ mixing GUI (PySide6)."""
+import os
+import sys
+import tempfile
+import traceback
+import webbrowser
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QRectF, QPointF
+from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont, QAction, QPainterPath
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
+    QPushButton, QLabel, QComboBox, QCheckBox, QDoubleSpinBox, QSpinBox, QGroupBox, QFormLayout,
+    QSlider, QProgressBar, QFileDialog, QMessageBox, QSplitter, QScrollArea, QHeaderView,
+    QAbstractItemView, QGridLayout, QSizePolicy, QToolButton,
+)
+
+from . import __version__, APP_NAME
+from .analysis import analyze_cached
+from .planner import Settings, STYLES, STYLE_HELP, FX, build_plan
+from . import renderer, updater
+
+AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".aiff", ".aif", ".opus", ".wma"}
+SECTION_COLORS = {
+    "Intro": "#3b82f6", "Build": "#f59e0b", "Drop": "#ef4444", "Chorus": "#ef4444",
+    "Breakdown": "#10b981", "Verse": "#8b8f98", "Outro": "#6366f1",
+}
+FX_COLORS = {"riser": "#e879f9", "snare_roll": "#fbbf24", "stutter": "#22d3ee", "rewind": "#f472b6",
+             "brake": "#fb923c", "gap": "#a3a3a3", "echo": "#60a5fa"}
+
+DARK_QSS = """
+QWidget { background: #15171c; color: #e6e6e6; font-size: 12px; }
+QGroupBox { border: 1px solid #2c313a; border-radius: 6px; margin-top: 14px; padding-top: 6px; }
+QGroupBox::title { subcontrol-origin: margin; left: 8px; color: #9aa4b2; }
+QTableWidget { background: #1b1e24; gridline-color: #2a2e36; selection-background-color: #2d4a7a; }
+QHeaderView::section { background: #20242b; color: #9aa4b2; border: none; padding: 4px; }
+QPushButton { background: #262b33; border: 1px solid #343a44; border-radius: 5px; padding: 6px 12px; }
+QPushButton:hover { background: #2f3540; }
+QPushButton:disabled { color: #666; }
+QPushButton#primary { background: #2563eb; border-color: #2563eb; font-weight: bold; }
+QPushButton#primary:hover { background: #3b74f0; }
+QComboBox, QSpinBox, QDoubleSpinBox { background: #20242b; border: 1px solid #343a44; border-radius: 4px; padding: 2px 6px; }
+QProgressBar { background: #20242b; border: 1px solid #343a44; border-radius: 4px; text-align: center; }
+QProgressBar::chunk { background: #2563eb; border-radius: 3px; }
+QScrollArea { border: none; }
+QToolTip { background: #20242b; color: #e6e6e6; border: 1px solid #343a44; }
+"""
+
+
+def fmt(sec):
+    return renderer.fmt_time(sec)
+
+
+# =============================================================== workers
+class AnalyzeWorker(QThread):
+    result = Signal(str, dict)
+    failed = Signal(str, str)
+
+    def __init__(self, paths, workers):
+        super().__init__()
+        self.paths = paths
+        self.workers = workers
+        self._stop = False
+
+    def run(self):
+        try:
+            with ProcessPoolExecutor(max_workers=self.workers) as ex:
+                futs = {ex.submit(analyze_cached, p): p for p in self.paths}
+                for f in as_completed(futs):
+                    if self._stop:
+                        break
+                    p = futs[f]
+                    try:
+                        self.result.emit(p, f.result())
+                    except Exception as e:
+                        self.failed.emit(p, str(e))
+        except Exception as e:
+            for p in self.paths:
+                self.failed.emit(p, f"analysis engine error: {e}")
+
+    def stop(self):
+        self._stop = True
+
+
+class RenderWorker(QThread):
+    progress = Signal(float, str)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, plan, path, keylock):
+        super().__init__()
+        self.plan, self.path, self.keylock = plan, path, keylock
+        self._cancel = False
+
+    def run(self):
+        try:
+            renderer.render(self.plan, self.path, keylock=self.keylock,
+                            progress=lambda f, m: self.progress.emit(f, m),
+                            cancel=lambda: self._cancel)
+            self.done.emit(self.path)
+        except renderer.Cancelled:
+            self.failed.emit("Cancelled")
+        except Exception as e:
+            traceback.print_exc()
+            self.failed.emit(str(e))
+
+    def cancel(self):
+        self._cancel = True
+
+
+class UpdateWorker(QThread):
+    checked = Signal(dict)
+    progress = Signal(float)
+    downloaded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, info=None):
+        super().__init__()
+        self.info = info
+
+    def run(self):
+        try:
+            if self.info is None:
+                self.checked.emit(updater.check())
+            else:
+                self.downloaded.emit(updater.download(self.info, lambda f: self.progress.emit(f)))
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+# =============================================================== timeline
+class Timeline(QWidget):
+    seek = Signal(float)
+
+    LANE_H = 58
+    TOP = 22
+
+    def __init__(self):
+        super().__init__()
+        self.plan = None
+        self.pps = 2.0
+        self.playhead = None
+        self.setMinimumHeight(self.TOP + 2 * self.LANE_H + 40)
+        self.setMouseTracking(True)
+
+    def set_plan(self, plan):
+        self.plan = plan
+        self._resize()
+        self.update()
+
+    def fit(self, width):
+        if self.plan:
+            self.pps = max(0.2, (width - 20) / max(1, self.plan["duration"]))
+            self._resize()
+
+    def _resize(self):
+        w = int((self.plan["duration"] if self.plan else 60) * self.pps) + 20
+        self.setMinimumWidth(w)
+        self.resize(w, self.height())
+
+    def x(self, t):
+        return 10 + t * self.pps
+
+    def set_playhead(self, t):
+        self.playhead = t
+        self.update()
+
+    def mousePressEvent(self, e):
+        if self.plan:
+            self.seek.emit(max(0.0, (e.position().x() - 10) / self.pps))
+
+    def wheelEvent(self, e):
+        if e.modifiers() & Qt.ControlModifier and self.plan:
+            f = 1.25 if e.angleDelta().y() > 0 else 0.8
+            self.pps = min(60, max(0.2, self.pps * f))
+            self._resize()
+            self.update()
+        else:
+            super().wheelEvent(e)
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor("#111318"))
+        if not self.plan:
+            p.setPen(QColor("#6b7280"))
+            p.drawText(self.rect(), Qt.AlignCenter, "The mix timeline appears here once tracks are analyzed")
+            return
+        plan = self.plan
+        # ruler
+        p.setPen(QColor("#3a3f4a"))
+        step = 30 if self.pps > 3 else 60 if self.pps > 1 else 120 if self.pps > 0.5 else 300
+        f = QFont()
+        f.setPointSize(8)
+        p.setFont(f)
+        t = 0
+        while t <= plan["duration"]:
+            x = self.x(t)
+            p.setPen(QColor("#2a2e36"))
+            p.drawLine(QPointF(x, self.TOP - 4), QPointF(x, self.height()))
+            p.setPen(QColor("#7b8494"))
+            p.drawText(QPointF(x + 2, 12), fmt(t))
+            t += step
+        # transitions shading
+        for tr in plan["transitions"]:
+            x0, x1 = self.x(tr["mix_start"]), self.x(tr["mix_end"])
+            p.fillRect(QRectF(x0, self.TOP, max(2, x1 - x0), 2 * self.LANE_H), QColor(255, 255, 255, 18))
+        # tracks
+        for i, P in enumerate(plan["tracks"]):
+            lane = i % 2
+            y0 = self.TOP + lane * self.LANE_H + 4
+            h = self.LANE_H - 8
+            tm = P["tmap"]
+            tr = P["track"]
+            x0, x1 = self.x(P["mix_start_play"]), self.x(P["mix_end"])
+            p.fillRect(QRectF(x0, y0, x1 - x0, h), QColor("#1f2430"))
+            for s in tr["sections"]:
+                a, b = max(s["start"], P["play_from"]), min(s["end"], P["play_to"])
+                if b <= a:
+                    continue
+                sx0, sx1 = self.x(tm.nat_to_mix(a)), self.x(tm.nat_to_mix(b))
+                c = QColor(SECTION_COLORS.get(s["label"], "#888"))
+                c.setAlpha(150)
+                p.fillRect(QRectF(sx0, y0, sx1 - sx0, h), c)
+                if sx1 - sx0 > 34:
+                    p.setPen(QColor(255, 255, 255, 200))
+                    p.drawText(QRectF(sx0 + 3, y0 + h - 14, sx1 - sx0 - 4, 12), Qt.AlignLeft, s["label"])
+            # energy curve
+            path = QPainterPath()
+            first = True
+            bt = tr["bar_times"]
+            for k, e in enumerate(tr["bar_energy"]):
+                tb = (bt[k] + bt[k + 1]) / 2 if k + 1 < len(bt) else bt[k]
+                if tb < P["play_from"] or tb > P["play_to"]:
+                    continue
+                pt = QPointF(self.x(tm.nat_to_mix(tb)), y0 + h - 16 - e * (h - 30))
+                if first:
+                    path.moveTo(pt)
+                    first = False
+                else:
+                    path.lineTo(pt)
+            p.setPen(QPen(QColor(255, 255, 255, 170), 1.2))
+            p.drawPath(path)
+            p.setPen(QColor("#ffffff"))
+            p.drawText(QRectF(x0 + 4, y0 + 2, max(10, x1 - x0 - 8), 14), Qt.AlignLeft,
+                       f"{i + 1}. {tr['title']}  ·  {tr['bpm']:.0f}→{P['eff_bpm'] * P['speed_pts'][-1][1]:.1f} BPM · {tr['camelot']}")
+            p.setPen(QPen(QColor("#4b5563"), 1))
+            p.drawRect(QRectF(x0, y0, x1 - x0, h))
+        # fx lane
+        fy = self.TOP + 2 * self.LANE_H + 4
+        for e in plan["fx"]:
+            x0, x1 = self.x(e["mix_start"]), self.x(e["mix_end"])
+            p.fillRect(QRectF(x0, fy, max(3, x1 - x0), 12), QColor(FX_COLORS.get(e["type"], "#999")))
+        for tr in plan["transitions"]:
+            x = self.x(tr["mix_anchor"])
+            p.setPen(QPen(QColor("#fbbf24"), 1.5, Qt.DashLine))
+            p.drawLine(QPointF(x, self.TOP), QPointF(x, fy + 14))
+            p.setPen(QColor("#fbbf24"))
+            p.drawText(QPointF(x + 3, fy + 28), tr["label"])
+        if self.playhead is not None:
+            x = self.x(self.playhead)
+            p.setPen(QPen(QColor("#f43f5e"), 2))
+            p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
+
+
+# =============================================================== main window
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} {__version__}")
+        self.resize(1400, 900)
+        self.setAcceptDrops(True)
+        self.items = []          # [{path, analysis, status}]
+        self.plan = None
+        self.overrides = {}
+        self.preview_path = None
+        self.preview_stale = True
+        self.analyzer = None
+        self.render_worker = None
+        self.pending = []
+        self.player = None
+        self._replan_timer = QTimer(self, singleShot=True, interval=250, timeout=self.replan)
+        self._build_ui()
+        self._init_player()
+        QTimer.singleShot(1500, lambda: self.check_updates(silent=True))
+
+    # ------------------------------------------------------------ UI
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        lay = QVBoxLayout(root)
+
+        # toolbar row
+        top = QHBoxLayout()
+        title = QLabel(f"<b style='font-size:16px'>🎧 {APP_NAME}</b>  <span style='color:#7b8494'>drop songs anywhere in this window</span>")
+        top.addWidget(title)
+        top.addStretch()
+        self.btn_add = QPushButton("Add Songs…")
+        self.btn_add.clicked.connect(self.add_dialog)
+        self.btn_update = QPushButton("⟳ Check for Updates")
+        self.btn_update.clicked.connect(lambda: self.check_updates(False))
+        top.addWidget(self.btn_add)
+        top.addWidget(self.btn_update)
+        lay.addLayout(top)
+
+        split = QSplitter(Qt.Vertical)
+        lay.addWidget(split, 1)
+
+        upper = QWidget()
+        ul = QHBoxLayout(upper)
+        ul.setContentsMargins(0, 0, 0, 0)
+
+        # track table
+        left = QVBoxLayout()
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(["Mix #", "Title", "BPM", "Key", "Energy", "Length", "Sections", "Status"])
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        left.addWidget(self.table, 1)
+        tb = QHBoxLayout()
+        for text, fn in (("▲ Up", lambda: self.move(-1)), ("▼ Down", lambda: self.move(1)),
+                         ("Remove", self.remove_selected), ("Clear", self.clear_all)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            tb.addWidget(b)
+        tb.addStretch()
+        left.addLayout(tb)
+        lw = QWidget()
+        lw.setLayout(left)
+        ul.addWidget(lw, 3)
+
+        # settings
+        ul.addWidget(self._settings_panel(), 2)
+        split.addWidget(upper)
+
+        # timeline
+        tlw = QWidget()
+        tll = QVBoxLayout(tlw)
+        tll.setContentsMargins(0, 0, 0, 0)
+        legend = QHBoxLayout()
+        legend.addWidget(QLabel("<b>Mix timeline</b> <span style='color:#7b8494'>(click to seek · Ctrl+wheel to zoom)</span>"))
+        legend.addStretch()
+        for k in ("Intro", "Build", "Drop", "Breakdown", "Verse", "Outro"):
+            legend.addWidget(QLabel(f"<span style='color:{SECTION_COLORS[k]}'>■</span> {k}"))
+        tll.addLayout(legend)
+        self.timeline = Timeline()
+        self.timeline.seek.connect(self.seek_to)
+        self.scroll = QScrollArea()
+        self.scroll.setWidget(self.timeline)
+        self.scroll.setWidgetResizable(False)
+        self.scroll.setMinimumHeight(self.timeline.minimumHeight() + 20)
+        tll.addWidget(self.scroll)
+
+        # transitions table
+        self.ttable = QTableWidget(0, 6)
+        self.ttable.setHorizontalHeaderLabels(["Time", "From → To", "Mix style", "Build-up / drop FX", "Tempo", "Notes"])
+        self.ttable.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.ttable.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.ttable.verticalHeader().setVisible(False)
+        self.ttable.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tll.addWidget(self.ttable)
+        split.addWidget(tlw)
+        split.setSizes([380, 480])
+
+        # transport
+        bot = QHBoxLayout()
+        self.btn_preview = QPushButton("▶ Build && Play Preview")
+        self.btn_preview.setObjectName("primary")
+        self.btn_preview.clicked.connect(self.preview)
+        self.btn_play = QPushButton("⏯ Play/Pause")
+        self.btn_play.clicked.connect(self.toggle_play)
+        self.btn_stop = QPushButton("■ Stop")
+        self.btn_stop.clicked.connect(self.stop_play)
+        self.btn_export = QPushButton("💾 Export Mix…")
+        self.btn_export.setObjectName("primary")
+        self.btn_export.clicked.connect(self.export)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.clicked.connect(self.cancel_render)
+        self.btn_cancel.setEnabled(False)
+        self.pos_label = QLabel("0:00 / 0:00")
+        self.progress = QProgressBar()
+        self.progress.setMaximumWidth(260)
+        self.status = QLabel("Drop audio files or folders to begin.")
+        for w in (self.btn_preview, self.btn_play, self.btn_stop, self.pos_label):
+            bot.addWidget(w)
+        bot.addStretch()
+        bot.addWidget(self.status)
+        bot.addWidget(self.progress)
+        bot.addWidget(self.btn_cancel)
+        bot.addWidget(self.btn_export)
+        lay.addLayout(bot)
+
+    def _settings_panel(self):
+        box = QWidget()
+        g = QGridLayout(box)
+        g.setContentsMargins(0, 0, 0, 0)
+
+        gb1 = QGroupBox("Order && Tempo")
+        f1 = QFormLayout(gb1)
+        self.c_order = QComboBox()
+        self.c_order.addItem("Auto (harmonic + BPM + energy)", "auto")
+        self.c_order.addItem("Keep my order", "keep")
+        self.c_tempo = QComboBox()
+        self.c_tempo.addItem("Follow the music", "follow")
+        self.c_tempo.addItem("Lock to fixed BPM", "fixed")
+        self.s_bpm = QDoubleSpinBox()
+        self.s_bpm.setRange(60, 200)
+        self.s_bpm.setValue(126)
+        self.s_bpm.setDecimals(1)
+        self.k_slide = QCheckBox("BPM sliding (glide into the next song's tempo)")
+        self.k_slide.setChecked(True)
+        self.c_slide = QComboBox()
+        for lbl, v in (("over 8 bars", 8), ("over 16 bars", 16), ("over 32 bars", 32), ("over the whole track", 0)):
+            self.c_slide.addItem(lbl, v)
+        self.c_slide.setCurrentIndex(1)
+        self.s_stretch = QSpinBox()
+        self.s_stretch.setRange(1, 25)
+        self.s_stretch.setValue(8)
+        self.s_stretch.setSuffix(" %")
+        self.k_keylock = QCheckBox("Keylock (keep pitch when tempo changes)")
+        self.k_keylock.setChecked(True)
+        f1.addRow("Track order", self.c_order)
+        f1.addRow("Tempo", self.c_tempo)
+        f1.addRow("Fixed BPM", self.s_bpm)
+        f1.addRow(self.k_slide)
+        f1.addRow("Slide", self.c_slide)
+        f1.addRow("Max tempo change", self.s_stretch)
+        f1.addRow(self.k_keylock)
+
+        gb2 = QGroupBox("Mix styles (auto picks from these)")
+        v2 = QVBoxLayout(gb2)
+        self.k_styles = {}
+        for k, name in STYLES.items():
+            cb = QCheckBox(name)
+            cb.setChecked(True)
+            cb.setToolTip(STYLE_HELP[k])
+            self.k_styles[k] = cb
+            v2.addWidget(cb)
+        h = QHBoxLayout()
+        h.addWidget(QLabel("Blend length"))
+        self.c_len = QComboBox()
+        for lbl, v in (("Auto (from intros)", "auto"), ("8 bars", "8"), ("16 bars", "16"), ("32 bars", "32")):
+            self.c_len.addItem(lbl, v)
+        h.addWidget(self.c_len)
+        v2.addLayout(h)
+
+        gb3 = QGroupBox("Build-up && drop FX")
+        v3 = QGridLayout(gb3)
+        self.k_fx = {}
+        for i, (k, name) in enumerate([(k, n) for k, n in FX.items() if k != "none"]):
+            cb = QCheckBox(name)
+            cb.setChecked(True)
+            self.k_fx[k] = cb
+            v3.addWidget(cb, i // 2, i % 2)
+        r = (len(self.k_fx) + 1) // 2
+        v3.addWidget(QLabel("How often"), r, 0)
+        self.sl_fx = QSlider(Qt.Horizontal)
+        self.sl_fx.setRange(0, 100)
+        self.sl_fx.setValue(60)
+        v3.addWidget(self.sl_fx, r, 1)
+        v3.addWidget(QLabel("Variation seed"), r + 1, 0)
+        sh = QHBoxLayout()
+        self.s_seed = QSpinBox()
+        self.s_seed.setRange(0, 99999)
+        self.s_seed.setValue(7)
+        dice = QToolButton()
+        dice.setText("🎲 Reshuffle")
+        dice.clicked.connect(lambda: self.s_seed.setValue((self.s_seed.value() * 7919 + 13) % 99999))
+        sh.addWidget(self.s_seed)
+        sh.addWidget(dice)
+        w = QWidget()
+        w.setLayout(sh)
+        v3.addWidget(w, r + 1, 1)
+
+        g.addWidget(gb1, 0, 0, 2, 1)
+        g.addWidget(gb2, 0, 1)
+        g.addWidget(gb3, 1, 1)
+
+        for wdg in [self.c_order, self.c_tempo, self.c_slide, self.c_len]:
+            wdg.currentIndexChanged.connect(self.settings_changed)
+        for wdg in [self.s_bpm, self.s_stretch, self.s_seed]:
+            wdg.valueChanged.connect(self.settings_changed)
+        for wdg in [self.k_slide, self.k_keylock, *self.k_styles.values(), *self.k_fx.values()]:
+            wdg.toggled.connect(self.settings_changed)
+        self.sl_fx.valueChanged.connect(self.settings_changed)
+        return box
+
+    def settings(self):
+        return Settings(
+            order_mode=self.c_order.currentData(),
+            tempo_mode=self.c_tempo.currentData(),
+            fixed_bpm=self.s_bpm.value(),
+            slide=self.k_slide.isChecked(),
+            slide_bars=self.c_slide.currentData(),
+            max_stretch=self.s_stretch.value() / 100.0,
+            keylock=self.k_keylock.isChecked(),
+            transition_bars=self.c_len.currentData(),
+            styles={k for k, cb in self.k_styles.items() if cb.isChecked()} or {"blend"},
+            fx={k for k, cb in self.k_fx.items() if cb.isChecked()},
+            fx_chance=self.sl_fx.value() / 100.0,
+            seed=self.s_seed.value(),
+            overrides=dict(self.overrides),
+        )
+
+    def settings_changed(self, *_):
+        self.s_bpm.setEnabled(self.c_tempo.currentData() == "fixed")
+        self.c_slide.setEnabled(self.k_slide.isChecked())
+        self._replan_timer.start()
+
+    # ------------------------------------------------------------ drag & drop
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        self.add_paths(paths)
+
+    def add_dialog(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Add songs", "",
+                                                "Audio (" + " ".join("*" + x for x in sorted(AUDIO_EXT)) + ")")
+        self.add_paths(files)
+
+    def add_paths(self, paths):
+        found = []
+        for p in paths:
+            if os.path.isdir(p):
+                for r, _, fs in os.walk(p):
+                    found += [os.path.join(r, f) for f in sorted(fs) if os.path.splitext(f)[1].lower() in AUDIO_EXT]
+            elif os.path.splitext(p)[1].lower() in AUDIO_EXT:
+                found.append(p)
+        have = {os.path.abspath(it["path"]) for it in self.items}
+        new = [os.path.abspath(p) for p in found if os.path.abspath(p) not in have]
+        if not new:
+            return
+        for p in new:
+            self.items.append({"path": p, "analysis": None, "status": "Queued"})
+        self.refresh_table()
+        self.pending += new
+        self._start_analysis()
+
+    def _start_analysis(self):
+        if self.analyzer and self.analyzer.isRunning():
+            return
+        if not self.pending:
+            return
+        batch, self.pending = self.pending, []
+        for it in self.items:
+            if it["path"] in batch:
+                it["status"] = "Analyzing…"
+        self.refresh_table()
+        workers = max(1, min(len(batch), (os.cpu_count() or 2) - 1))
+        self.analyzer = AnalyzeWorker(batch, workers)
+        self.analyzer.result.connect(self._analyzed)
+        self.analyzer.failed.connect(self._analysis_failed)
+        self.analyzer.finished.connect(self._start_analysis)
+        self.analyzer.start()
+        self.status.setText(f"Analyzing {len(batch)} song(s): tempo, beat grid, key, sections…")
+
+    def _item(self, path):
+        return next((it for it in self.items if it["path"] == path), None)
+
+    def _analyzed(self, path, res):
+        it = self._item(path)
+        if it:
+            it["analysis"] = res
+            it["status"] = "Ready"
+        self.refresh_table()
+        self._replan_timer.start()
+
+    def _analysis_failed(self, path, err):
+        it = self._item(path)
+        if it:
+            it["status"] = "Error: " + err[:80]
+        self.refresh_table()
+
+    # ------------------------------------------------------------ table
+    def refresh_table(self):
+        pos = {}
+        if self.plan:
+            for i, P in enumerate(self.plan["tracks"]):
+                pos[P["track"]["path"]] = i + 1
+        self.table.setRowCount(len(self.items))
+        for r, it in enumerate(self.items):
+            a = it["analysis"]
+            secs = ""
+            if a:
+                secs = " › ".join(f"{s['label']}({s['end_bar'] - s['start_bar']})" for s in a["sections"])
+            vals = [str(pos.get(it["path"], "")), a["title"] if a else os.path.basename(it["path"]),
+                    f"{a['bpm']:.1f}" if a else "", f"{a['camelot']} ({a['key']})" if a else "",
+                    f"{a['avg_energy'] * 10:.1f}" if a else "", fmt(a["duration"]) if a else "", secs, it["status"]]
+            for c, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                if c == 6:
+                    item.setToolTip(secs)
+                self.table.setItem(r, c, item)
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+
+    def move(self, d):
+        r = self.table.currentRow()
+        if r < 0 or not (0 <= r + d < len(self.items)):
+            return
+        self.items[r], self.items[r + d] = self.items[r + d], self.items[r]
+        self.refresh_table()
+        self.table.selectRow(r + d)
+        if self.c_order.currentData() == "auto":
+            self.c_order.setCurrentIndex(1)  # moving tracks implies manual order
+        self._replan_timer.start()
+
+    def remove_selected(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            del self.items[r]
+        self.refresh_table()
+        self._replan_timer.start()
+
+    def clear_all(self):
+        self.items = []
+        self.plan = None
+        self.overrides = {}
+        self.refresh_table()
+        self.timeline.set_plan(None)
+        self.ttable.setRowCount(0)
+
+    # ------------------------------------------------------------ planning
+    def replan(self):
+        ready = [it["analysis"] for it in self.items if it["analysis"]]
+        if len(ready) < 2:
+            self.plan = None
+            self.timeline.set_plan(None)
+            self.ttable.setRowCount(0)
+            if ready:
+                self.status.setText("Add at least one more song to build a mix.")
+            return
+        try:
+            self.plan = build_plan(ready, self.settings())
+        except Exception as e:
+            traceback.print_exc()
+            self.status.setText(f"Planning error: {e}")
+            return
+        self.preview_stale = True
+        self.timeline.set_plan(self.plan)
+        self.timeline.fit(self.scroll.viewport().width())
+        self.refresh_table()
+        self.fill_transitions()
+        n = len(self.plan["tracks"])
+        self.status.setText(f"Mix plan: {n} songs, {fmt(self.plan['duration'])}. Preview or export when ready.")
+
+    def fill_transitions(self):
+        trs = self.plan["transitions"]
+        self.ttable.setRowCount(len(trs))
+        for r, t in enumerate(trs):
+            key = (t["from_path"], t["to_path"])
+            ov = self.overrides.get(key, {})
+            self.ttable.setItem(r, 0, QTableWidgetItem(fmt(t["mix_anchor"])))
+            self.ttable.setItem(r, 1, QTableWidgetItem(f"{t['from']}  →  {t['to']}"))
+            cs = QComboBox()
+            cs.addItem(f"Auto ({STYLES[t['style']]})", "auto")
+            for k in t["allowed_styles"]:
+                cs.addItem(STYLES[k], k)
+            cs.setCurrentIndex(max(0, cs.findData(ov.get("style", "auto"))))
+            cs.setToolTip(STYLE_HELP[t["style"]])
+            cs.currentIndexChanged.connect(lambda _i, k=key, c=cs: self.set_override(k, "style", c.currentData()))
+            self.ttable.setCellWidget(r, 2, cs)
+            cf = QComboBox()
+            cf.addItem(f"Auto ({FX[t['fx']]})", "auto")
+            for k in t["allowed_fx"]:
+                cf.addItem(FX[k], k)
+            cf.setCurrentIndex(max(0, cf.findData(ov.get("fx", "auto"))))
+            cf.currentIndexChanged.connect(lambda _i, k=key, c=cf: self.set_override(k, "fx", c.currentData()))
+            self.ttable.setCellWidget(r, 3, cf)
+            self.ttable.setItem(r, 4, QTableWidgetItem(f"{t['tempo']:.1f}" + (" (slide)" if t["slide"] else "")))
+            note = "beatmatched" if t["beatmatched"] else "tempo jump (not beatmatched)"
+            note += f" · A bar {t['a_bar']} → B bar {t['b_bar']}"
+            self.ttable.setItem(r, 5, QTableWidgetItem(note))
+        self.ttable.resizeColumnsToContents()
+        self.ttable.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+
+    def set_override(self, key, field, value):
+        ov = self.overrides.setdefault(key, {})
+        if value == "auto":
+            ov.pop(field, None)
+        else:
+            ov[field] = value
+        if field == "style":
+            ov.pop("fx", None)
+        self._replan_timer.start()
+
+    # ------------------------------------------------------------ render / play
+    def _init_player(self):
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+            self.player = QMediaPlayer(self)
+            self.audio_out = QAudioOutput(self)
+            self.player.setAudioOutput(self.audio_out)
+            self.player.positionChanged.connect(self._pos_changed)
+        except Exception as e:
+            self.player = None
+            print("Audio playback unavailable:", e)
+
+    def _pos_changed(self, ms):
+        t = ms / 1000
+        self.timeline.set_playhead(t)
+        dur = self.plan["duration"] if self.plan else 0
+        self.pos_label.setText(f"{fmt(t)} / {fmt(dur)}")
+        x = self.timeline.x(t)
+        sb = self.scroll.horizontalScrollBar()
+        vw = self.scroll.viewport().width()
+        if x < sb.value() or x > sb.value() + vw - 40:
+            sb.setValue(int(x - vw * 0.2))
+
+    def _start_render(self, path, on_done):
+        if not self.plan:
+            QMessageBox.information(self, APP_NAME, "Add at least two songs first.")
+            return
+        if self.render_worker and self.render_worker.isRunning():
+            return
+        self.render_worker = RenderWorker(self.plan, path, self.k_keylock.isChecked())
+        self.render_worker.progress.connect(lambda f, m: (self.progress.setValue(int(f * 100)), self.status.setText(m)))
+        self.render_worker.done.connect(on_done)
+        self.render_worker.failed.connect(self._render_failed)
+        self.render_worker.finished.connect(lambda: (self.btn_cancel.setEnabled(False), self._busy(False)))
+        self._busy(True)
+        self.btn_cancel.setEnabled(True)
+        self.render_worker.start()
+
+    def _busy(self, b):
+        for w in (self.btn_preview, self.btn_export):
+            w.setEnabled(not b)
+
+    def _render_failed(self, msg):
+        self.status.setText(f"Render failed: {msg}")
+        if msg != "Cancelled":
+            QMessageBox.warning(self, APP_NAME, f"Rendering failed:\n{msg}")
+
+    def cancel_render(self):
+        if self.render_worker:
+            self.render_worker.cancel()
+
+    def preview(self):
+        if not self.preview_stale and self.preview_path and os.path.exists(self.preview_path):
+            self.toggle_play()
+            return
+        if self.player:
+            self.player.stop()
+            self.player.setSource(QUrl())
+        path = os.path.join(tempfile.gettempdir(), f"djautomix_preview_{os.getpid()}.wav")
+        self._start_render(path, self._preview_ready)
+
+    def _preview_ready(self, path):
+        self.preview_path = path
+        self.preview_stale = False
+        self.status.setText("Preview ready - playing.")
+        if self.player:
+            self.player.setSource(QUrl.fromLocalFile(path))
+            self.player.play()
+
+    def toggle_play(self):
+        if not self.player:
+            return
+        from PySide6.QtMultimedia import QMediaPlayer
+        if self.player.source().isEmpty():
+            self.preview()
+            return
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def stop_play(self):
+        if self.player:
+            self.player.stop()
+
+    def seek_to(self, t):
+        self.timeline.set_playhead(t)
+        if self.player and not self.player.source().isEmpty():
+            self.player.setPosition(int(t * 1000))
+
+    def export(self):
+        if not self.plan:
+            QMessageBox.information(self, APP_NAME, "Add at least two songs first.")
+            return
+        filters = "MP3 (*.mp3);;WAV (*.wav);;FLAC (*.flac)" if renderer.mp3_supported() else "WAV (*.wav);;FLAC (*.flac)"
+        path, flt = QFileDialog.getSaveFileName(self, "Export mix", os.path.join(os.path.expanduser("~"), "DJ AutoMix.mp3"), filters)
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += "." + flt.split("*.")[1].rstrip(")")
+        self._start_render(path, self._exported)
+
+    def _exported(self, path):
+        self.status.setText(f"Exported {os.path.basename(path)} (+ tracklist and .cue)")
+        QMessageBox.information(self, APP_NAME, f"Mix exported:\n{path}\n\nA tracklist (.txt) and CUE sheet were saved next to it.")
+
+    # ------------------------------------------------------------ updates
+    def check_updates(self, silent=False):
+        self.btn_update.setEnabled(False)
+        self._upd = UpdateWorker()
+        self._upd.checked.connect(lambda info: self._update_info(info, silent))
+        self._upd.failed.connect(lambda e: (None if silent else QMessageBox.warning(self, APP_NAME, f"Update check failed:\n{e}")))
+        self._upd.finished.connect(lambda: self.btn_update.setEnabled(True))
+        self._upd.start()
+
+    def _update_info(self, info, silent):
+        if not info["available"]:
+            self.btn_update.setText("⟳ Check for Updates")
+            if not silent:
+                QMessageBox.information(self, APP_NAME, f"You're up to date (version {info['current']}).")
+            return
+        self.btn_update.setText(f"⬆ Update to {info['latest']}")
+        if silent:
+            return
+        notes = info["notes"][:800]
+        if not updater.is_frozen() or os.name != "nt" or not info["asset_url"]:
+            if QMessageBox.question(self, APP_NAME, f"Version {info['latest']} is available (you have {info['current']}).\n\n{notes}\n\nOpen the download page?") == QMessageBox.Yes:
+                webbrowser.open(info["url"])
+            return
+        if QMessageBox.question(self, APP_NAME, f"Version {info['latest']} is available (you have {info['current']}).\n\n{notes}\n\nDownload and install now? The app will restart.") != QMessageBox.Yes:
+            return
+        self._dl = UpdateWorker(info)
+        self._dl.progress.connect(lambda f: (self.progress.setValue(int(f * 100)), self.status.setText("Downloading update…")))
+        self._dl.downloaded.connect(self._install_update)
+        self._dl.failed.connect(lambda e: QMessageBox.warning(self, APP_NAME, f"Download failed:\n{e}"))
+        self._dl.start()
+
+    def _install_update(self, zip_path):
+        try:
+            updater.install_and_restart(zip_path)
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"Install failed:\n{e}")
+            return
+        QApplication.quit()
+
+    def closeEvent(self, e):
+        if self.analyzer:
+            self.analyzer.stop()
+        if self.render_worker:
+            self.render_worker.cancel()
+        super().closeEvent(e)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.plan:
+            self.timeline.fit(self.scroll.viewport().width())
+
+
+def setup_ffmpeg():
+    """Make a bundled ffmpeg visible to audioread (m4a/aac decoding) if none is installed."""
+    import shutil
+    if shutil.which("ffmpeg"):
+        return
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        d = os.path.join(os.path.expanduser("~"), ".djautomix_cache", "bin")
+        os.makedirs(d, exist_ok=True)
+        dst = os.path.join(d, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        if not os.path.exists(dst):
+            shutil.copy2(exe, dst)
+            os.chmod(dst, 0o755)
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    except Exception:
+        pass
+
+
+def main():
+    setup_ffmpeg()
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setStyle("Fusion")
+    app.setStyleSheet(DARK_QSS)
+    w = MainWindow()
+    w.show()
+    if len(sys.argv) > 1:
+        w.add_paths(sys.argv[1:])
+    sys.exit(app.exec())

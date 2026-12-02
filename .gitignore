@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec.bak
+st/
+test_songs/
+*.wav
+*.mp3
+*.flac

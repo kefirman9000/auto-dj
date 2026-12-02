@@ -1,0 +1,64 @@
+name: Windows release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Stamp version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          (Get-Content djautomix/__init__.py) -replace '__version__ = ".*"', "__version__ = `"$v`"" | Set-Content djautomix/__init__.py
+          Get-Content djautomix/__init__.py
+
+      - name: Build app
+        run: pyinstaller --noconfirm --clean DJAutoMix.spec
+
+      - name: Smoke test (analyze + plan + render synthetic songs)
+        shell: pwsh
+        run: |
+          python tools/make_test_songs.py st
+          $p = Start-Process -FilePath "dist\DJAutoMix\DJAutoMix.exe" -ArgumentList "--selftest","st","st\out.wav" -Wait -PassThru
+          if (Test-Path st\out.wav.error.txt) { Get-Content st\out.wav.error.txt }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path st\out.wav)) { throw "selftest failed ($($p.ExitCode))" }
+          Write-Host "Selftest OK: $((Get-Item st\out.wav).Length) bytes"
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          $name = if ("${{ github.ref_type }}" -eq "tag") { "DJAutoMix-${{ github.ref_name }}-windows.zip" } else { "DJAutoMix-dev-windows.zip" }
+          Compress-Archive -Path dist\DJAutoMix -DestinationPath $name
+          "ZIP_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DJAutoMix-windows
+          path: ${{ env.ZIP_NAME }}
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_NAME }}
+          generate_release_notes: true
