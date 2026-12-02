@@ -21,6 +21,7 @@ STYLES = {
     "echo_out": "Echo Out",
     "stem_swap": "Stem Swap",
     "build_blend": "Build Blend",
+    "fade": "Simple Fade",
 }
 STYLE_HELP = {
     "blend": "B's intro rides over A's outro, bass swap on the phrase, B's drop lands as A leaves.",
@@ -31,6 +32,7 @@ STYLE_HELP = {
     "echo_out": "A echoes out on the last beat while B's intro rises underneath (works across any tempo).",
     "stem_swap": "Long phrase-by-phrase stem handover: B's drums, then bass, then vocals/music replace A's (needs stems).",
     "build_blend": "After A's drop, B's intro/build blends over A's breakdown/build while A slowly fades; B's drop lands where A's next drop would be.",
+    "fade": "Plain crossfade: A fades out while B fades in. No EQ tricks or effects; works across any tempo.",
 }
 FX = {
     "none": "None",
@@ -48,9 +50,10 @@ STYLE_FX = {
     "drop_to_drop": ["none", "stutter", "rewind", "brake", "gap", "echo", "riser", "snare_roll"],
     "build_swap": ["none", "riser", "snare_roll", "stutter", "rewind", "brake", "gap"],
     "bridge": ["none", "echo"],
-    "echo_out": ["echo"],
+    "echo_out": ["echo", "none"],
     "stem_swap": ["none"],
     "build_blend": ["none", "riser", "snare_roll"],
+    "fade": ["none"],
 }
 KEY_MODES = {
     "off": "Off",
@@ -58,13 +61,15 @@ KEY_MODES = {
     "glide_back": "Shift next song, then glide back to its real key",
     "slide": "Slide current song into the next song's key",
 }
-FEELS = {"smooth": "Smooth (long blends)", "mixed": "Mixed", "energetic": "Energetic (cuts & drops)"}
+FEELS = {"classic": "Classic (just fades, no effects)", "smooth": "Smooth (long blends)", "mixed": "Mixed", "energetic": "Energetic (cuts & drops)"}
+CLASSIC_STYLES = {"blend", "build_blend", "fade"}
 FEEL_WEIGHTS = {
-    "smooth": {"build_blend": 4.0, "blend": 4.0, "stem_swap": 4.0, "double_drop": 1.2, "bridge": 1.5,
+    "classic": {"build_blend": 4.0, "blend": 4.0, "fade": 1.0},
+    "smooth": {"fade": 0.1, "build_blend": 4.0, "blend": 4.0, "stem_swap": 4.0, "double_drop": 1.2, "bridge": 1.5,
                "build_swap": 0.35, "drop_to_drop": 0.25, "echo_out": 0.15},
-    "mixed": {"build_blend": 3.0, "blend": 3.0, "stem_swap": 2.5, "double_drop": 1.3, "bridge": 1.5,
+    "mixed": {"fade": 0.3, "build_blend": 3.0, "blend": 3.0, "stem_swap": 2.5, "double_drop": 1.3, "bridge": 1.5,
               "build_swap": 2.0, "drop_to_drop": 1.5, "echo_out": 0.6},
-    "energetic": {"build_blend": 1.5, "blend": 1.0, "stem_swap": 1.2, "double_drop": 2.0, "bridge": 1.2,
+    "energetic": {"fade": 0.2, "build_blend": 1.5, "blend": 1.0, "stem_swap": 1.2, "double_drop": 2.0, "bridge": 1.2,
                   "build_swap": 3.0, "drop_to_drop": 3.0, "echo_out": 1.0},
 }
 STYLE_WEIGHT = FEEL_WEIGHTS["mixed"]
@@ -90,7 +95,8 @@ class Settings:
     pre_roll_bars: int = 8              # incoming build under the outgoing track on cut styles
     styles: set = field(default_factory=lambda: set(STYLES))
     fx: set = field(default_factory=lambda: set(FX) - {"none"})
-    fx_chance: float = 0.4
+    fx_chance: float = 0.3
+    effects: bool = True                # master switch for build-up / drop FX
     seed: int = 7
     min_play_bars: int = 24
     target_db: float = -14.0
@@ -305,15 +311,17 @@ class Planner:
         s = self.s
         style = ov.get("style", "auto")
         if style == "auto" or style not in allowed:
-            cands = [st for st in allowed if st in s.styles] or allowed
             fw = FEEL_WEIGHTS.get(s.transition_feel, STYLE_WEIGHT)
-            w = [fw[st] * (0.35 if st == last_style else 1.0) for st in cands]
+            cands = [st for st in allowed if st in s.styles and fw.get(st, 0) > 0] or \
+                    [st for st in allowed if fw.get(st, 0) > 0] or allowed
+            w = [fw.get(st, 0.1) * (0.35 if st == last_style else 1.0) for st in cands]
             style = self.rng.choices(cands, weights=w)[0]
         fx = ov.get("fx", "auto")
         options = STYLE_FX[style]
         if fx == "auto" or fx not in options:
-            usable = [f for f in options if f != "none" and f in s.fx]
-            if style == "echo_out":
+            fx_on = s.effects and s.transition_feel != "classic"
+            usable = [f for f in options if f != "none" and f in s.fx] if fx_on else []
+            if style == "echo_out" and fx_on:
                 fx = "echo"
             elif usable and self.rng.random() < s.fx_chance:
                 w = [1.0 / (1 + 3 * self.fx_count.get(f, 0)) for f in usable]
@@ -343,14 +351,16 @@ class Planner:
         need = entry + self.s.min_play_bars
         ah = [h for h in highs(a) if h["start_bar"] >= entry]
         bh = highs(b)
-        ok = {"echo_out"}
+        classic = self.s.transition_feel == "classic"
+        ok = {"fade"} if classic else {"echo_out", "fade"}
         nd = self._next_drop(A)
         if beatmatched and nd is not None and bh and bh[0]["start_bar"] >= 8:
             ok.add("build_blend")
         if self.s.drops_per_song == "one" and "build_blend" in ok:
-            ok = {"build_blend"}
-            if not beatmatched:
-                ok = {"echo_out"}
+            return {"build_blend"}
+        if classic:
+            if beatmatched:
+                ok.add("blend")
             return ok
         if beatmatched:
             ok.add("blend")
@@ -404,6 +414,7 @@ class Planner:
         allowed = [st for st in STYLES if st in valid]
         style, fx = self._choose(A, B, allowed, ov, last_style)
 
+        A["_beatmatched"] = beatmatched
         geo = self._geometry(style, fx, A, B, T)
         if geo.get("roll") and beatmatched and not geo["pre"]:
             geo["pre"] = int(geo["roll"])
@@ -497,6 +508,9 @@ class Planner:
                 Ae["lo"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
                 Be["hi"] += curve(T0, Ts, 0.0, 1.0, "in")
                 Be["lo"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
+        elif style == "fade":
+            Ae["vol"] += curve(Tm, T1, 1.0, 0.0, "out")
+            Be["vol"] += curve(Tm, Tm + (T1 - Tm) * 0.7, 0.0, 1.0, "in")
         elif style == "stem_swap":
             # phrase-by-phrase handover: drums -> bass -> vocals -> music
             q = max(1, (pre // 4) // 4 * 4) if pre >= 16 else max(1, pre // 4)
@@ -703,6 +717,14 @@ class Planner:
             bstart = prevB["start_bar"] if prevB else max(0, fd - 8)
             b_anchor = max(0, min(bstart, fd - 8))
             g.update(a_anchor=a_anchor, b_anchor=b_anchor, post=0 if fx == "echo" else 8)
+        elif style == "fade":
+            mixbar = 240.0 / T
+            L = 16 if A.get("_beatmatched", True) else 4
+            L = int(max(L, 4 * math.ceil((20.0 if L >= 16 else 8.0) / mixbar / 4)))
+            entry_ok = a["outro_start_bar"] - entry >= s.min_play_bars
+            a_anchor = a["outro_start_bar"] if entry_ok else max(entry + s.min_play_bars, a["nbars"] - L)
+            a_anchor = int(min(a_anchor, max(entry + 4, a["nbars"] - L)))
+            g.update(a_anchor=a_anchor, b_anchor=0, post=min(L, max(1, a["nbars"] - a_anchor)), fade_bars=L)
         else:  # echo_out
             entry_ok = a["outro_start_bar"] - entry >= s.min_play_bars
             a_anchor = a["outro_start_bar"] if entry_ok else a["nbars"]

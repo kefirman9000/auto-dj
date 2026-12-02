@@ -52,6 +52,8 @@ The app checks for new versions on startup. Click **⟳ Check for Updates** to d
 
 Separation only runs around transitions.
 
+**Classic mixing:** set *Feel → Classic* for plain DJ mixing: long fades and EQ blends only, no effects, cuts or stem tricks. Or keep any feel and untick **Use build-up & drop effects**.
+
 **Build-up and drop FX:** Noise Riser, Snare Roll, Stutter Roll, Vinyl Rewind, Tape Stop, Drop Gap, Echo Freeze. Choose which are allowed, how often, and a variation seed.
 
 **Fix the analysis / approve drops**
@@ -59,6 +61,10 @@ Separation only runs around transitions.
 - **Smart drop picking:** click **🎯 Pick drop** (or right-click → *The drop is around here*) and click roughly where the drop hits, anywhere within ~2 bars. A green marker previews where it'll snap. The app finds the beat where the energy and bass actually jump, prefers bar/phrase starts, and plays it back so you can hear it. If the drop clearly starts on a beat that isn't bar 1, it offers to shift the bar grid to match.
 - Double-click any song to open the editor: waveform with beat grid and energy curve, BPM ×2/÷2/×1.5/×⅔, "bar 1 starts at playhead", ±beat/±10 ms nudges, a click track to check the grid, draggable section edges, right-click to relabel/split/merge/set the drop. Corrections are saved per file.
 - **↺ Reset** menu: reset settings, clear transition overrides, or clear all corrections.
+
+**Live playback:** **▶ Play mix** mixes on the fly from the playhead (a few seconds ahead of what you hear), with no waiting for a full render. Click the timeline to jump, use **⏮ / ⏭** to hop between transitions, and change any setting while listening: it applies right away. Live preview uses the fast built-in stems; **Export** renders the full-quality mix (with AI stems if chosen).
+
+**Housekeeping:** no preview files are written. Leftover temp files are cleaned automatically, and **↺ Reset → Clean up temporary files** / **Clear analysis cache** free space on demand.
 
 **Output:** preview playback with a clickable, zoomable timeline (Ctrl+wheel to zoom). Export to MP3 / WAV / FLAC, plus a tracklist `.txt` and `.cue` sheet.
 
@@ -87,6 +93,8 @@ djautomix/renderer.py   renders the plan, mastering, MP3/WAV/FLAC + tracklist/CU
 djautomix/gui.py        PySide6 interface
 djautomix/stems.py      stem separation (built-in DSP / Demucs AI)
 djautomix/editor.py     section, beat-grid and drop editor
+djautomix/live.py       live (streaming) mix playback
+djautomix/cleanup.py    temp-file housekeeping
 djautomix/updater.py    GitHub Releases self-updater + AI add-on lookup
 tools/make_test_songs.py  synthetic test tracks used by CI
 ```

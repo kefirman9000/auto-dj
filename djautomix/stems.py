@@ -25,7 +25,7 @@ import librosa
 SR = 44100
 STEM_NAMES = ("drums", "bass", "vocals", "music")
 ENGINE_LABELS = {
-    "off": "Off",
+    "off": "Off (EQ mixing only)",
     "dsp": "Normal - built-in (drums / bass / music)",
     "demucs": "AI - Demucs (drums / bass / vocals / music)",
 }

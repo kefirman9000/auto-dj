@@ -680,9 +680,27 @@ class TrackEditor(QDialog):
             if 0 <= i < len(y):
                 y[i:e] += (c[:e - i] * (0.6 if k % 4 == 0 else 0.35))[:, None]
             k += 1
-        path = os.path.join(tempfile.gettempdir(), f"djautomix_click_{os.getpid()}.wav")
+        from .cleanup import temp_dir
+        path = os.path.join(temp_dir(), f"click_{os.getpid()}_{id(self)}.wav")
+        self._click_files = getattr(self, "_click_files", set()) | {path}
+        if self.player:
+            self.player.setSource(QUrl())
         sf.write(path, np.clip(y, -1, 1).astype(np.float32), sr)
         return path
+
+    def _cleanup_clips(self):
+        if self.player:
+            self.player.setSource(QUrl())
+        for f in getattr(self, "_click_files", ()):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+    def done(self, r):
+        self.stop()
+        self._cleanup_clips()
+        super().done(r)
 
     def closeEvent(self, e):
         self.stop()

@@ -39,6 +39,8 @@ QPushButton { background: #262b33; border: 1px solid #343a44; border-radius: 5px
 QPushButton:hover { background: #2f3540; }
 QPushButton:disabled { color: #666; }
 QPushButton:checked { background: #15803d; border-color: #22c55e; }
+QCheckBox:disabled, QLabel:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { color: #555b66; }
+QSlider:disabled { opacity: 0.4; }
 QPushButton#primary { background: #2563eb; border-color: #2563eb; font-weight: bold; }
 QPushButton#primary:hover { background: #3b74f0; }
 QComboBox, QSpinBox, QDoubleSpinBox { background: #20242b; border: 1px solid #343a44; border-radius: 4px; padding: 2px 6px; }
@@ -286,8 +288,6 @@ class MainWindow(QMainWindow):
         self.items = []          # [{path, analysis, status}]
         self.plan = None
         self.overrides = {}
-        self.preview_path = None
-        self.preview_stale = True
         self.analyzer = None
         self.render_worker = None
         self.pending = []
@@ -317,6 +317,9 @@ class MainWindow(QMainWindow):
         rm.addAction("Reset settings to defaults", self.reset_settings)
         rm.addAction("Clear per-transition overrides", self.reset_overrides)
         rm.addAction("Clear all my section / drop corrections", self.reset_edits)
+        rm.addSeparator()
+        rm.addAction("Clean up temporary files", self.clean_temp)
+        rm.addAction("Clear analysis cache (songs get re-analyzed)", self.clear_analysis_cache)
         rm.addSeparator()
         rm.addAction("Reset everything", lambda: (self.reset_settings(), self.reset_overrides(), self.reset_edits()))
         self.btn_reset.setMenu(rm)
@@ -397,13 +400,19 @@ class MainWindow(QMainWindow):
 
         # transport
         bot = QHBoxLayout()
-        self.btn_preview = QPushButton("▶ Build && Play Preview")
+        self.btn_preview = QPushButton("▶ Play mix")
         self.btn_preview.setObjectName("primary")
-        self.btn_preview.clicked.connect(self.preview)
-        self.btn_play = QPushButton("⏯ Play/Pause")
-        self.btn_play.clicked.connect(self.toggle_play)
+        self.btn_preview.setToolTip("Live playback: mixed on the fly from the playhead, no rendering wait. "
+                                    "Click the timeline to jump; settings changes apply right away.")
+        self.btn_preview.clicked.connect(self.toggle_play)
+        self.btn_play = QPushButton("⏮ Prev transition")
+        self.btn_play.clicked.connect(lambda: self.jump_transition(-1))
+        self.btn_next = QPushButton("Next transition ⏭")
+        self.btn_next.clicked.connect(lambda: self.jump_transition(1))
         self.btn_stop = QPushButton("■ Stop")
         self.btn_stop.clicked.connect(self.stop_play)
+        self.live_state = QLabel("")
+        self.live_state.setStyleSheet("color:#7b8494")
         self.btn_export = QPushButton("💾 Export Mix…")
         self.btn_export.setObjectName("primary")
         self.btn_export.clicked.connect(self.export)
@@ -414,7 +423,7 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(260)
         self.status = QLabel("Drop audio files or folders to begin.")
-        for w in (self.btn_preview, self.btn_play, self.btn_stop, self.pos_label):
+        for w in (self.btn_preview, self.btn_stop, self.btn_play, self.btn_next, self.pos_label, self.live_state):
             bot.addWidget(w)
         bot.addStretch()
         bot.addWidget(self.status)
@@ -516,17 +525,20 @@ class MainWindow(QMainWindow):
 
         gb3 = QGroupBox("Build-up && drop FX")
         v3 = QGridLayout(gb3)
+        self.k_effects = QCheckBox("Use build-up && drop effects (risers, snare rolls, rewinds…)")
+        self.k_effects.setChecked(True)
+        v3.addWidget(self.k_effects, 0, 0, 1, 2)
         self.k_fx = {}
         for i, (k, name) in enumerate([(k, n) for k, n in FX.items() if k != "none"]):
             cb = QCheckBox(name)
             cb.setChecked(True)
             self.k_fx[k] = cb
-            v3.addWidget(cb, i // 2, i % 2)
-        r = (len(self.k_fx) + 1) // 2
+            v3.addWidget(cb, 1 + i // 2, i % 2)
+        r = 1 + (len(self.k_fx) + 1) // 2
         v3.addWidget(QLabel("How often"), r, 0)
         self.sl_fx = QSlider(Qt.Horizontal)
         self.sl_fx.setRange(0, 100)
-        self.sl_fx.setValue(40)
+        self.sl_fx.setValue(30)
         v3.addWidget(self.sl_fx, r, 1)
         v3.addWidget(QLabel("Variation seed"), r + 1, 0)
         sh = QHBoxLayout()
@@ -552,7 +564,7 @@ class MainWindow(QMainWindow):
             wdg.currentIndexChanged.connect(self.settings_changed)
         for wdg in [self.s_bpm, self.s_stretch, self.s_seed, self.s_keymax]:
             wdg.valueChanged.connect(self.settings_changed)
-        for wdg in [self.k_slide, self.k_keylock, *self.k_styles.values(), *self.k_fx.values()]:
+        for wdg in [self.k_slide, self.k_keylock, self.k_effects, *self.k_styles.values(), *self.k_fx.values()]:
             wdg.toggled.connect(self.settings_changed)
         self.sl_fx.valueChanged.connect(self.settings_changed)
         return box
@@ -572,6 +584,7 @@ class MainWindow(QMainWindow):
             fx_chance=self.sl_fx.value() / 100.0,
             seed=self.s_seed.value(),
             transition_feel=self.c_feel.currentData(),
+            effects=self.k_effects.isChecked(),
             drops_per_song=self.c_drops.currentData(),
             stems=self.c_stems.currentData(),
             key_mode=self.c_key.currentData(),
@@ -583,6 +596,14 @@ class MainWindow(QMainWindow):
         self.s_bpm.setEnabled(self.c_tempo.currentData() == "fixed")
         self.c_slide.setEnabled(self.k_slide.isChecked())
         self.c_key.setEnabled(self.k_keylock.isChecked())
+        classic = self.c_feel.currentData() == "classic"
+        self.k_effects.setEnabled(not classic)
+        fx_on = self.k_effects.isChecked() and not classic
+        for cb in self.k_fx.values():
+            cb.setEnabled(fx_on)
+        self.sl_fx.setEnabled(fx_on)
+        for k, cb in self.k_styles.items():
+            cb.setEnabled(not classic or k in ("blend", "build_blend", "fade"))
         self.s_keymax.setEnabled(self.k_keylock.isChecked() and self.c_key.currentData() != "off")
         self._replan_timer.start()
 
@@ -828,7 +849,7 @@ class MainWindow(QMainWindow):
     def reset_settings(self):
         widgets = [self.c_order, self.c_tempo, self.s_bpm, self.k_slide, self.c_slide, self.s_stretch,
                    self.k_keylock, self.c_key, self.s_keymax, self.c_feel, self.c_drops, self.c_stems,
-                   self.c_len, self.sl_fx, self.s_seed, *self.k_styles.values(), *self.k_fx.values()]
+                   self.c_len, self.sl_fx, self.s_seed, self.k_effects, *self.k_styles.values(), *self.k_fx.values()]
         for w in widgets:
             w.blockSignals(True)
         d = Settings()
@@ -842,6 +863,7 @@ class MainWindow(QMainWindow):
         self.c_key.setCurrentIndex(self.c_key.findData(d.key_mode))
         self.s_keymax.setValue(d.max_key_shift)
         self.c_feel.setCurrentIndex(self.c_feel.findData(d.transition_feel))
+        self.k_effects.setChecked(d.effects)
         self.c_drops.setCurrentIndex(self.c_drops.findData(d.drops_per_song))
         self.c_stems.setCurrentIndex(self.c_stems.findData(d.stems))
         self.c_len.setCurrentIndex(self.c_len.findData(d.transition_bars))
@@ -853,6 +875,22 @@ class MainWindow(QMainWindow):
             w.blockSignals(False)
         self.settings_changed()
         self.status.setText("Settings reset to defaults.")
+
+    def clean_temp(self):
+        from . import cleanup
+        if self.render_worker and self.render_worker.isRunning():
+            QMessageBox.information(self, APP_NAME, "Wait for the export to finish first.")
+            return
+        freed = cleanup.clean()
+        self.status.setText(f"Cleaned up {freed / 1e6:.1f} MB of temporary files.")
+
+    def clear_analysis_cache(self):
+        from . import cleanup
+        if QMessageBox.question(self, APP_NAME, "Clear the analysis cache? Songs are re-analyzed the next "
+                                "time they're added (your corrections are kept).") != QMessageBox.Yes:
+            return
+        freed = cleanup.clean(analysis_cache=True)
+        self.status.setText(f"Analysis cache cleared ({freed / 1e6:.1f} MB).")
 
     def reset_overrides(self):
         self.overrides = {}
@@ -886,13 +924,14 @@ class MainWindow(QMainWindow):
             traceback.print_exc()
             self.status.setText(f"Planning error: {e}")
             return
-        self.preview_stale = True
         self.timeline.set_plan(self.plan)
+        if self.player:
+            self.player.set_plan(self.plan, self.k_keylock.isChecked())
         self.timeline.fit(self.scroll.viewport().width())
         self.refresh_table()
         self.fill_transitions()
         n = len(self.plan["tracks"])
-        self.status.setText(f"Mix plan: {n} songs, {fmt(self.plan['duration'])}. Preview or export when ready.")
+        self.status.setText(f"Mix plan: {n} songs, {fmt(self.plan['duration'])}. Press Play to listen live, Export when ready.")
 
     def fill_transitions(self):
         trs = self.plan["transitions"]
@@ -941,17 +980,30 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ render / play
     def _init_player(self):
         try:
-            from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
-            self.player = QMediaPlayer(self)
-            self.audio_out = QAudioOutput(self)
-            self.player.setAudioOutput(self.audio_out)
-            self.player.positionChanged.connect(self._pos_changed)
+            from .live import LivePlayer
+            self.player = LivePlayer(self, on_position=self._pos_changed, on_state=self._live_state)
         except Exception as e:
             self.player = None
             print("Audio playback unavailable:", e)
 
-    def _pos_changed(self, ms):
-        t = ms / 1000
+    def _live_state(self, st):
+        if st == "playing":
+            self.btn_preview.setText("⏸ Pause")
+            txt = "▶ live"
+            if self.plan and self.plan.get("stems") == "demucs":
+                txt += " (fast stems while previewing; Export uses AI)"
+            self.live_state.setText(txt)
+        elif st == "buffering":
+            self.live_state.setText("⏳ mixing…")
+        elif st in ("paused", "stopped"):
+            self.btn_preview.setText("▶ Play mix")
+            self.live_state.setText("")
+        elif st.startswith("error"):
+            self.btn_preview.setText("▶ Play mix")
+            self.live_state.setText("")
+            QMessageBox.warning(self, APP_NAME, f"Live playback stopped:\n{st[6:]}")
+
+    def _pos_changed(self, t):
         self.timeline.set_playhead(t)
         dur = self.plan["duration"] if self.plan else 0
         self.pos_label.setText(f"{fmt(t)} / {fmt(dur)}")
@@ -977,8 +1029,7 @@ class MainWindow(QMainWindow):
         self.render_worker.start()
 
     def _busy(self, b):
-        for w in (self.btn_preview, self.btn_export):
-            w.setEnabled(not b)
+        self.btn_export.setEnabled(not b)
 
     def _render_failed(self, msg):
         self.status.setText(f"Render failed: {msg}")
@@ -989,35 +1040,20 @@ class MainWindow(QMainWindow):
         if self.render_worker:
             self.render_worker.cancel()
 
-    def preview(self):
-        if not self.preview_stale and self.preview_path and os.path.exists(self.preview_path):
-            self.toggle_play()
-            return
-        if self.player:
-            self.player.stop()
-            self.player.setSource(QUrl())
-        path = os.path.join(tempfile.gettempdir(), f"djautomix_preview_{os.getpid()}.wav")
-        self._start_render(path, self._preview_ready)
-
-    def _preview_ready(self, path):
-        self.preview_path = path
-        self.preview_stale = False
-        self.status.setText("Preview ready - playing.")
-        if self.player:
-            self.player.setSource(QUrl.fromLocalFile(path))
-            self.player.play()
-
     def toggle_play(self):
         if not self.player:
+            QMessageBox.information(self, APP_NAME, "No audio output device was found.")
             return
-        from PySide6.QtMultimedia import QMediaPlayer
-        if self.player.source().isEmpty():
-            self.preview()
+        if not self.plan:
+            QMessageBox.information(self, APP_NAME, "Add at least two songs first.")
             return
-        if self.player.playbackState() == QMediaPlayer.PlayingState:
+        if self.player.playing:
             self.player.pause()
+        elif self.player.sink is not None:
+            self.player.resume()
         else:
-            self.player.play()
+            self.player.set_plan(self.plan, self.k_keylock.isChecked())
+            self.player.play(self.timeline.playhead or 0.0)
 
     def stop_play(self):
         if self.player:
@@ -1025,8 +1061,27 @@ class MainWindow(QMainWindow):
 
     def seek_to(self, t):
         self.timeline.set_playhead(t)
-        if self.player and not self.player.source().isEmpty():
-            self.player.setPosition(int(t * 1000))
+        if self.plan:
+            self.pos_label.setText(f"{fmt(t)} / {fmt(self.plan['duration'])}")
+        if self.player:
+            self.player.seek(t)
+
+    def jump_transition(self, d):
+        if not self.plan or not self.plan["transitions"]:
+            return
+        now = self.player.position() if (self.player and self.player.sink) else (self.timeline.playhead or 0.0)
+        starts = [max(0.0, t["mix_start"] - 8.0) for t in self.plan["transitions"]]
+        if d > 0:
+            nxt = [x for x in starts if x > now + 1.0]
+            t = nxt[0] if nxt else starts[-1]
+        else:
+            prv = [x for x in starts if x < now - 3.0]
+            t = prv[-1] if prv else 0.0
+        if self.player and not self.player.playing:
+            self.seek_to(t)
+            self.toggle_play()
+        else:
+            self.seek_to(t)
 
     def export(self):
         if not self.plan:
@@ -1093,6 +1148,8 @@ class MainWindow(QMainWindow):
         os._exit(0)
 
     def closeEvent(self, e):
+        if self.player:
+            self.player.stop()
         if self.analyzer:
             self.analyzer.stop()
         if self.render_worker:
@@ -1126,6 +1183,11 @@ def setup_ffmpeg():
 
 def main():
     setup_ffmpeg()
+    try:  # silently remove stale temp files left by earlier runs / older versions
+        from . import cleanup
+        cleanup.clean(min_age_s=600)
+    except Exception:
+        pass
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")

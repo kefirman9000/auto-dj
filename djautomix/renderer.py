@@ -11,7 +11,7 @@ import soundfile as sf
 from . import dsp
 from .dsp import SR
 
-FX_LEVEL = {"riser": 0.55, "snare_roll": 0.6}
+FX_LEVEL = {"riser": 0.38, "snare_roll": 0.32}
 
 
 class Cancelled(Exception):
@@ -50,7 +50,8 @@ def render(plan, out_path, keylock=True, progress=None, cancel=None):
 
     total = plan["duration"] + 1.0
     N = int(total * SR)
-    tmpdir = tempfile.mkdtemp(prefix="djautomix_")
+    from .cleanup import temp_dir
+    tmpdir = tempfile.mkdtemp(prefix="render_", dir=temp_dir())
     try:
         mm = np.lib.format.open_memmap(os.path.join(tmpdir, "mix.npy"), mode="w+",
                                        dtype=np.float32, shape=(N, 2))
