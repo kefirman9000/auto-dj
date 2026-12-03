@@ -103,6 +103,7 @@ class Settings:
     target_db: float = -14.0
     level_match: bool = True            # match perceived loudness (LUFS) of what's actually played
     overrides: dict = field(default_factory=dict)   # {(pathA, pathB): {"style":..,"fx":..}}
+    track_overrides: dict = field(default_factory=dict)  # {path: {"fade_in_bars", "fade_out_bars", "end_bar"}}
 
 
 # ------------------------------------------------------------ key helpers
@@ -275,6 +276,7 @@ class Planner:
             fade_s = 8 * 4 * lt["period"] / L["mult"] / max(1e-6, L["speed_pts"][-1][1])
         Lend = L["tmap"].nat_to_mix(L["play_to"])
         L["env"]["vol"] += curve(Lend - fade_s, Lend, 1.0, 0.0, "out")
+        self._apply_user_fades(plans)
         aux = [ax for p in plans for ax in p.get("aux", [])]
         for p in plans + aux:
             p["mix_end"] = float(p["tmap"].nat_to_mix(p["play_to"]))
@@ -343,6 +345,38 @@ class Planner:
                 fx = "none"
         self.fx_count[fx] = self.fx_count.get(fx, 0) + 1
         return style, fx
+
+    def _apply_user_fades(self, plans):
+        """Fades / end trims the user drew on the timeline (DAW-style handles)."""
+        for P in plans:
+            tr = P["track"]
+            spd = max(1e-6, P["speed_pts"][-1][1])
+            P["bar_mix_s"] = 4 * tr["period"] / spd
+            P["auto_play_to"] = P["play_to"]
+            P["auto_mix_end"] = float(P["tmap"].nat_to_mix(P["play_to"]))
+            P["user_fade"] = {}
+            o = self.s.track_overrides.get(tr["path"])
+            if not o:
+                continue
+            if o.get("end_bar") is not None:
+                end_t = bar_time(tr, int(o["end_bar"]))
+                lo = P["play_from"] + 4 * tr["period"] * 2
+                P["play_to"] = float(min(P["play_to"], max(lo, end_t)))
+            m0 = float(P["tmap"].nat_to_mix(P["play_from"]))
+            m1 = float(P["tmap"].nat_to_mix(P["play_to"]))
+            fi = float(o.get("fade_in_bars") or 0) * P["bar_mix_s"]
+            fo = float(o.get("fade_out_bars") or 0) * P["bar_mix_s"]
+            fi = min(fi, 0.9 * (m1 - m0))
+            fo = min(fo, 0.9 * (m1 - m0) - fi)
+            pts = []
+            if fi > 0.05:
+                pts += curve(m0, m0 + fi, 0.0, 1.0, "in")
+            if fo > 0.05:
+                pts += curve(m1 - fo, m1, 1.0, 0.0, "out")
+            if pts:
+                P["env"].setdefault("fade", [])
+                P["env"]["fade"] = sorted(pts)
+            P["user_fade"] = {"fade_in_s": fi, "fade_out_s": fo, "trimmed": o.get("end_bar") is not None}
 
     TARGET_LUFS = -11.0
 

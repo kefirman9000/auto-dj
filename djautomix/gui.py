@@ -6,6 +6,8 @@ import traceback
 import webbrowser
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
+import numpy as np
+
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QRectF, QPointF
 from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont, QAction, QPainterPath
 from PySide6.QtWidgets import (
@@ -139,6 +141,8 @@ class Timeline(QWidget):
     seek = Signal(float)
     moved = Signal(int, int)          # transition index, A bar where B's anchor should land
     reset_position = Signal(int)
+    fades_changed = Signal(int, dict)  # track index, {"fade_in_bars"|"fade_out_bars"|"end_bar": value}
+    reset_fades = Signal(int)
 
     LANE_H = 58
     TOP = 22
@@ -154,6 +158,9 @@ class Timeline(QWidget):
         self.drag = None
         self.ghost = None
         self.snap_fn = None
+        self.fdrag = None             # fade / trim drag in progress
+        self.hover_i = None
+        self.HS = 7                   # handle size (px)
 
     def set_plan(self, plan):
         self.plan = plan
@@ -183,16 +190,72 @@ class Timeline(QWidget):
                 return i
         return None
 
+    # ---- fade handles / trim edge geometry
+    def _handles(self, i):
+        r = dict(self.block_rects).get(i)
+        if r is None:
+            return None
+        P = self.plan["tracks"][i]
+        uf = P.get("user_fade") or {}
+        fi = uf.get("fade_in_s", 0.0) * self.pps
+        fo = uf.get("fade_out_s", 0.0) * self.pps
+        return {"in": QPointF(r.left() + fi, r.top() + 6), "out": QPointF(r.right() - fo, r.top() + 6),
+                "edge_x": r.right(), "rect": r}
+
+    def _hit_fade(self, pos):
+        if not self.plan:
+            return None
+        for i, r in reversed(self.block_rects):
+            if not r.adjusted(-8, -4, 8, 4).contains(pos):
+                continue
+            h = self._handles(i)
+            for kind in ("out", "in"):
+                c = h[kind]
+                if abs(pos.x() - c.x()) <= self.HS + 2 and abs(pos.y() - c.y()) <= self.HS + 3:
+                    return i, kind
+            if abs(pos.x() - h["edge_x"]) <= 6 and pos.y() > r.top() + 14:
+                return i, "trim"
+        return None
+
+    def _fade_value(self, i, kind, x, free):
+        P = self.plan["tracks"][i]
+        tr = P["track"]
+        bar_s = P.get("bar_mix_s") or 4 * tr["period"]
+        start, end = P["mix_start_play"], P["mix_end"]
+        t = (x - 10) / self.pps
+        if kind == "trim":
+            t = min(max(t, start + 2 * bar_s), P.get("auto_mix_end", end))
+            nat = float(P["tmap"].mix_to_nat(t))
+            fbar = (nat - tr["bar_times"][0]) / (4 * tr["period"])
+            bar = int(round(fbar)) if not free else int(np.floor(fbar))
+            tb = float(P["tmap"].nat_to_mix(tr["bar_times"][0] + bar * 4 * tr["period"]))
+            return {"end_bar": bar}, tb
+        length = (end - t) if kind == "out" else (t - start)
+        length = max(0.0, min(length, 0.9 * (end - start)))
+        bars = length / bar_s
+        bars = round(bars) if not free else round(bars * 4) / 4
+        key = "fade_out_bars" if kind == "out" else "fade_in_bars"
+        return {key: bars}, (end - bars * bar_s) if kind == "out" else (start + bars * bar_s)
+
     def mousePressEvent(self, e):
         if not self.plan:
             return
+        hit = self._hit_fade(e.position()) if e.button() == Qt.LeftButton else None
+        if hit:
+            self.fdrag = {"i": hit[0], "kind": hit[1], "val": None, "t": None}
+            return
         i = self._block_at(e.position())
-        if e.button() == Qt.RightButton and i:
+        if e.button() == Qt.RightButton and i is not None:
             m = QMenu(self)
-            tr = self.plan["transitions"][i - 1]
-            a = m.addAction("Reset position (automatic)")
-            a.setEnabled(bool(tr.get("user_placed")))
-            a.triggered.connect(lambda: self.reset_position.emit(i - 1))
+            if i > 0:
+                tr = self.plan["transitions"][i - 1]
+                a = m.addAction("Reset position (automatic)")
+                a.setEnabled(bool(tr.get("user_placed")))
+                a.triggered.connect(lambda: self.reset_position.emit(i - 1))
+            uf = self.plan["tracks"][i].get("user_fade") or {}
+            a2 = m.addAction("Reset fades && trim")
+            a2.setEnabled(bool(uf.get("fade_in_s") or uf.get("fade_out_s") or uf.get("trimmed")))
+            a2.triggered.connect(lambda: self.reset_fades.emit(i))
             m.exec(e.globalPosition().toPoint())
             return
         if e.button() == Qt.LeftButton and i and self.snap_fn:
@@ -203,6 +266,21 @@ class Timeline(QWidget):
         self.seek.emit(max(0.0, (e.position().x() - 10) / self.pps))
 
     def mouseMoveEvent(self, e):
+        if self.fdrag:
+            d = self.fdrag
+            d["val"], d["t"] = self._fade_value(d["i"], d["kind"], e.position().x(),
+                                                bool(e.modifiers() & Qt.ShiftModifier))
+            self.update()
+            return
+        if self.plan and not self.drag:
+            hi = self._block_at(e.position())
+            if hi != self.hover_i:
+                self.hover_i = hi
+                self.update()
+            hit = self._hit_fade(e.position())
+            if hit:
+                self.setCursor(Qt.SplitHCursor if hit[1] == "trim" else Qt.SizeHorCursor)
+                return
         if self.drag:
             dx = e.position().x() - self.drag["x0"]
             if abs(dx) > 3:
@@ -219,7 +297,18 @@ class Timeline(QWidget):
         else:
             self.setCursor(Qt.ArrowCursor)
 
+    def leaveEvent(self, e):
+        if self.hover_i is not None:
+            self.hover_i = None
+            self.update()
+
     def mouseReleaseEvent(self, e):
+        if self.fdrag:
+            d, self.fdrag = self.fdrag, None
+            if d["val"] is not None:
+                self.fades_changed.emit(d["i"], d["val"])
+            self.update()
+            return
         if not self.drag:
             return
         d, g = self.drag, self.ghost
@@ -239,6 +328,78 @@ class Timeline(QWidget):
             self.update()
         else:
             super().wheelEvent(e)
+
+    def _gain_curve(self, P, ts):
+        def env(pts):
+            if not pts:
+                return np.ones_like(ts)
+            pts = sorted(pts)
+            return np.interp(ts, [q[0] for q in pts], [q[1] for q in pts])
+        e = P["env"]
+        g = env(e["vol"]) * env(e.get("fade")) * np.maximum(env(e["hi"]) * env(e.get("music")),
+                                                           0.6 * env(e["lo"]) * env(e.get("bass")))
+        return np.clip(g, 0, 1)
+
+    def _paint_fades(self, p, i, P, x0, x1, y0, h):
+        """Volume overlay (auto transition fades + user fades) and DAW-style handles."""
+        if x1 - x0 < 6:
+            return
+        n = int(max(8, min(400, (x1 - x0) / 3)))
+        xs = np.linspace(x0, x1, n)
+        ts = (xs - 10) / self.pps
+        g = self._gain_curve(P, ts)
+        d = self.fdrag if self.fdrag and self.fdrag["i"] == i and self.fdrag["t"] is not None else None
+        if d:
+            tt = d["t"]
+            if d["kind"] == "out" and tt < P["mix_end"]:
+                k = np.clip((P["mix_end"] - ts) / max(1e-6, P["mix_end"] - tt), 0, 1)
+                g = np.minimum(g, np.sin(k * np.pi / 2))
+            elif d["kind"] == "in" and tt > P["mix_start_play"]:
+                k = np.clip((ts - P["mix_start_play"]) / max(1e-6, tt - P["mix_start_play"]), 0, 1)
+                g = np.minimum(g, np.sin(k * np.pi / 2))
+            elif d["kind"] == "trim":
+                g = np.where(ts > tt, 0.0, g)
+        if g.min() < 0.98:
+            top = QPainterPath()
+            top.moveTo(QPointF(x0, y0))
+            for x, v in zip(xs, g):
+                top.lineTo(QPointF(x, y0 + (1 - v) * h))
+            top.lineTo(QPointF(x1, y0))
+            top.closeSubpath()
+            p.fillPath(top, QColor(0, 0, 0, 110))
+            line = QPainterPath()
+            line.moveTo(QPointF(xs[0], y0 + (1 - g[0]) * h))
+            for x, v in zip(xs[1:], g[1:]):
+                line.lineTo(QPointF(x, y0 + (1 - v) * h))
+            p.setPen(QPen(QColor(253, 230, 138, 200), 1.4))
+            p.drawPath(line)
+        if d and d["kind"] == "trim":
+            xt = self.x(d["t"])
+            p.fillRect(QRectF(xt, y0, x1 - xt, h), QColor(0, 0, 0, 150))
+            p.setPen(QPen(QColor("#f43f5e"), 2))
+            p.drawLine(QPointF(xt, y0), QPointF(xt, y0 + h))
+        uf = P.get("user_fade") or {}
+        show = self.hover_i == i or (self.fdrag and self.fdrag["i"] == i) or \
+            uf.get("fade_in_s") or uf.get("fade_out_s")
+        if not show:
+            return
+        hd = self._handles(i)
+        for kind in ("in", "out"):
+            c = QPointF(hd[kind])
+            if d and d["kind"] == kind:
+                c.setX(self.x(d["t"]))
+            p.setPen(QPen(QColor("#111318"), 1))
+            p.setBrush(QColor("#ffffff"))
+            p.drawRect(QRectF(c.x() - self.HS / 2 - 1, c.y() - self.HS / 2 - 1, self.HS + 2, self.HS + 2))
+        p.setBrush(Qt.NoBrush)
+        if d and d["val"]:
+            k, v = next(iter(d["val"].items()))
+            lab = {"fade_in_bars": f"fade in {v:g} bars", "fade_out_bars": f"fade out {v:g} bars",
+                   "end_bar": f"end at bar {v + 1}"}[k]
+            bx = min(self.x(d["t"]) + 8, self.width() - 130)
+            p.fillRect(QRectF(bx, y0 + 14, 9 + 7 * len(lab), 18), QColor(20, 20, 20, 220))
+            p.setPen(QColor("#fde68a"))
+            p.drawText(QPointF(bx + 5, y0 + 27), lab)
 
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -311,6 +472,7 @@ class Timeline(QWidget):
                        f"{i + 1}. {tr['title']}  ·  {tr['bpm']:.0f}→{P['eff_bpm'] * P['speed_pts'][-1][1]:.1f} BPM · {tr['camelot']}")
             p.setPen(QPen(QColor("#4b5563"), 1))
             p.drawRect(QRectF(x0, y0, x1 - x0, h))
+            self._paint_fades(p, i, P, x0, x1, y0, h)
         # intro loops (drawn in the lane of the track they belong to)
         lane_of = {P["track"]["path"]: i % 2 for i, P in enumerate(plan["tracks"])}
         for ax in plan.get("aux", []):
@@ -447,6 +609,7 @@ class MainWindow(QMainWindow):
         self.items = []          # [{path, analysis, status}]
         self.plan = None
         self.overrides = {}
+        self.track_overrides = {}
         self.analyzer = None
         self.render_worker = None
         self.pending = []
@@ -474,7 +637,7 @@ class MainWindow(QMainWindow):
         self.btn_reset = QPushButton("↺ Reset")
         rm = QMenu(self)
         rm.addAction("Reset settings to defaults", self.reset_settings)
-        rm.addAction("Clear per-transition overrides", self.reset_overrides)
+        rm.addAction("Clear transition overrides, moves && fades", self.reset_overrides)
         rm.addAction("Clear all my section / drop corrections", self.reset_edits)
         rm.addSeparator()
         rm.addAction("Clean up temporary files", self.clean_temp)
@@ -537,8 +700,8 @@ class MainWindow(QMainWindow):
         tll = QVBoxLayout(tlw)
         tll.setContentsMargins(0, 0, 0, 0)
         legend = QHBoxLayout()
-        legend.addWidget(QLabel("<b>Mix timeline</b> <span style='color:#7b8494'>(click to seek · drag a song to re-align it, "
-                                "Shift = no snapping · Ctrl+wheel to zoom)</span>"))
+        legend.addWidget(QLabel("<b>Mix timeline</b> <span style='color:#7b8494'>(click to seek · drag a song to re-align · "
+                                "drag corner handles to fade, right edge to trim · Shift = no snapping · Ctrl+wheel zoom)</span>"))
         legend.addStretch()
         for k in ("Intro", "Build", "Drop", "Breakdown", "Verse", "Outro"):
             legend.addWidget(QLabel(f"<span style='color:{SECTION_COLORS[k]}'>■</span> {k}"))
@@ -548,6 +711,8 @@ class MainWindow(QMainWindow):
         self.timeline.snap_fn = lambda i, t, free: snap_targets(self.plan, i, t, free)
         self.timeline.moved.connect(self._song_moved)
         self.timeline.reset_position.connect(self._reset_position)
+        self.timeline.fades_changed.connect(self._fades_changed)
+        self.timeline.reset_fades.connect(self._reset_fades)
         self.scroll = QScrollArea()
         self.scroll.setWidget(self.timeline)
         self.scroll.setWidgetResizable(False)
@@ -770,6 +935,7 @@ class MainWindow(QMainWindow):
             key_mode=self.c_key.currentData(),
             max_key_shift=self.s_keymax.value(),
             overrides=dict(self.overrides),
+            track_overrides={k: dict(v) for k, v in self.track_overrides.items()},
         )
 
     def settings_changed(self, *_):
@@ -914,6 +1080,7 @@ class MainWindow(QMainWindow):
         self.items = []
         self.plan = None
         self.overrides = {}
+        self.track_overrides = {}
         self.refresh_table()
         self.timeline.set_plan(None)
         self.ttable.setRowCount(0)
@@ -1081,6 +1248,7 @@ class MainWindow(QMainWindow):
 
     def reset_overrides(self):
         self.overrides = {}
+        self.track_overrides = {}
         self._replan_timer.start()
         self.status.setText("Per-transition overrides cleared.")
 
@@ -1176,6 +1344,32 @@ class MainWindow(QMainWindow):
         self.overrides.setdefault(key, {})["a_bar"] = int(a_bar)
         self.status.setText(f"Moved: {t['to']} now lines up at {t['from']} bar {a_bar + 1}. "
                             "Right-click it to go back to automatic.")
+        self.replan()
+
+    def _fades_changed(self, i, upd):
+        P = self.plan["tracks"][i]
+        path = P["track"]["path"]
+        before = dict(self.track_overrides.get(path, {}))
+        o = self.track_overrides.setdefault(path, {})
+        for k, v in upd.items():
+            if k != "end_bar" and not v:
+                o.pop(k, None)
+            else:
+                o[k] = v
+        try:
+            tr = P["track"]
+            auto_end = int(round((P.get("auto_play_to", P["play_to"]) - tr["bar_times"][0]) / (4 * tr["period"])))
+            editlog.log("fade_edit", tr,
+                        before={"fade_in_bars": before.get("fade_in_bars", 0), "fade_out_bars": before.get("fade_out_bars", 0),
+                                "end_bar": before.get("end_bar"), "auto_end_bar": auto_end},
+                        after=dict(upd),
+                        position=("first" if i == 0 else "last" if i == len(self.plan["tracks"]) - 1 else "middle"))
+        except Exception as e:
+            print("edit log:", e)
+        self.replan()
+
+    def _reset_fades(self, i):
+        self.track_overrides.pop(self.plan["tracks"][i]["track"]["path"], None)
         self.replan()
 
     def _reset_position(self, i):

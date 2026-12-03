@@ -64,6 +64,9 @@ def _segment(P, x, a, b, plan, keylock, stems_engine, is_start, is_end):
             filt[-xf:] = filt[-xf:] * w + y[s1 - xf:s1] * (1 - w)
         y[s0:s1] = filt
     e_v = _env(P["env"]["vol"], t)
+    e_u = _env(P["env"].get("fade"), t)
+    if e_u is not None:
+        e_v = e_u if e_v is None else e_v * e_u
     if e_v is not None:
         y *= e_v[:, None]
     f = min(len(y) // 4, int(0.006 * SR))

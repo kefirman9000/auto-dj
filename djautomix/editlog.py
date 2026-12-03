@@ -258,6 +258,24 @@ def summarize(entries):
     if shifts:
         rows.append(("Timeline", f"Songs moved {np.mean(shifts):+.0f} bars on average", len(shifts)))
 
+    fades = [e for e in entries if e["kind"] == "fade_edit"]
+    fo = [e["after"]["fade_out_bars"] for e in fades if (e.get("after") or {}).get("fade_out_bars")]
+    fi = [e["after"]["fade_in_bars"] for e in fades if (e.get("after") or {}).get("fade_in_bars")]
+    tr_ = [e["after"]["end_bar"] - e["before"]["auto_end_bar"] for e in fades
+           if "end_bar" in (e.get("after") or {}) and (e.get("before") or {}).get("auto_end_bar") is not None]
+    if fo:
+        rows.append(("Fades", f"Fade-out drawn (avg {np.mean(fo):.0f} bars)", len(fo)))
+        if len(fo) >= 2:
+            sug.append(f"Fade-outs are often drawn by hand (~{np.median(fo):.0f} bars) - make the automatic fade-out that long.")
+    if fi:
+        rows.append(("Fades", f"Fade-in drawn (avg {np.mean(fi):.0f} bars)", len(fi)))
+        if len(fi) >= 2:
+            sug.append(f"Fade-ins are often drawn by hand (~{np.median(fi):.0f} bars) - bring songs in more gently.")
+    if tr_:
+        rows.append(("Fades", f"Songs trimmed to end earlier (avg {np.mean(tr_):+.0f} bars)", len(tr_)))
+        if len(tr_) >= 2 and np.mean(tr_) < 0:
+            sug.append(f"Songs are often cut ~{-np.mean(tr_):.0f} bars earlier - end the outgoing song sooner in transitions.")
+
     st = C((e["before"], e["after"]) for e in ovs if e.get("field") == "style")
     for (a, b), n in st.most_common(6):
         rows.append(("Style", f"{a} → {b}", n))
@@ -280,7 +298,7 @@ def summarize(entries):
 
     md = ["# DJ AutoMix edit report", "",
           f"{len(entries)} logged edits ({len(ed)} editor saves, {len(picks)} drop picks, {len(drags)} timeline moves, "
-          f"{len(ovs)} transition overrides, {len(exports)} exports).", "",
+          f"{len(ovs)} transition overrides, {len(fades)} fade/trim edits, {len(exports)} exports).", "",
           "## Repeated adjustments", "", "| Area | Pattern | Times |", "|---|---|---|"]
     md += [f"| {a} | {p} | {n} |" for a, p, n in rows] or ["| - | nothing logged yet | 0 |"]
     md += ["", "## Could be automated", ""] + ([f"- {x}" for x in dict.fromkeys(sug)] or ["- Not enough repeats yet."])

@@ -89,6 +89,9 @@ def render(plan, out_path, keylock=True, progress=None, cancel=None):
                     filt[-xf:] = filt[-xf:] * w + y[s1 - xf:s1] * (1 - w)
                 y[s0:s1] = filt
             e_v = _env(P["env"]["vol"], t)
+            e_u = _env(P["env"].get("fade"), t)
+            if e_u is not None:
+                e_v = e_u if e_v is None else e_v * e_u
             if e_v is not None:
                 y *= e_v[:, None]
             # click-free edges
@@ -168,6 +171,9 @@ def _render_segment(P, x, mm, N, plan, keylock):
             fr = np.interp(t[s0:s1], [p[0] for p in pts], [p[1] for p in pts])
             y[s0:s1] = dsp.filter_sweep(y[s0:s1], f["kind"], fr)
     e_v = _env(P["env"]["vol"], t)
+    e_u = _env(P["env"].get("fade"), t)
+    if e_u is not None:
+        e_v = e_u if e_v is None else e_v * e_u
     if e_v is not None:
         y *= e_v[:, None]
     f = min(len(y) // 4, int(0.004 * SR))
