@@ -65,6 +65,8 @@ Separation only runs around transitions.
 
 **Drag to re-align:** drag a song left/right on the timeline to choose where it comes in. While dragging, a ghost shows where it will sit and what lines up ("B's drop lands right after A's drop", "...on the start of A's drop (double drop)", "...on A's breakdown"). It snaps to the previous song's section boundaries and the 4-bar phrase grid (hold **Shift** for any bar). Songs after it follow along. Right-click a moved song → *Reset position* to go back to automatic.
 
+**📊 Edit report:** every manual adjustment is logged as *what the app chose → what you changed it to*: BPM and bar-1 fixes, drop moves (how many bars, earlier/later, where the real drop was), section edges and relabels, smart drop picks, timeline drags (described musically, e.g. "later within A's drop, +8 bars"), style/effect overrides, and the settings you export with. The report counts repeated patterns and suggests what to automate (e.g. "Drops are usually picked too early by ~8 bars"). **Copy report** gives a Markdown summary to share; **Export…** saves it plus the raw JSON log.
+
 **Live playback:** **▶ Play mix** mixes on the fly from the playhead (a few seconds ahead of what you hear), with no waiting for a full render. Click the timeline to jump, use **⏮ / ⏭** to hop between transitions, and change any setting while listening: it applies right away. Live preview uses the fast built-in stems; **Export** renders the full-quality mix (with AI stems if chosen).
 
 **Housekeeping:** no preview files are written. Leftover temp files are cleaned automatically, and **↺ Reset → Clean up temporary files** / **Clear analysis cache** free space on demand.
@@ -98,6 +100,7 @@ djautomix/stems.py      stem separation (built-in DSP / Demucs AI)
 djautomix/editor.py     section, beat-grid and drop editor
 djautomix/live.py       live (streaming) mix playback
 djautomix/cleanup.py    temp-file housekeeping
+djautomix/editlog.py    before/after edit log + pattern report
 djautomix/updater.py    GitHub Releases self-updater + AI add-on lookup
 tools/make_test_songs.py  synthetic test tracks used by CI
 ```

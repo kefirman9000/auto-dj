@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import analysis as an
+from . import editlog
 
 SECTION_COLORS = {
     "Intro": "#3b82f6", "Build": "#f59e0b", "Drop": "#ef4444", "Chorus": "#ef4444",
@@ -238,6 +239,7 @@ class TrackEditor(QDialog):
             "approved": bool(cur.get("drop_approved")),
         }
         self.dirty = False
+        self._review = review
         title = f"Edit sections - {cur['title']}"
         if review:
             title = f"Review drop ({review[0]}/{review[1]}) - {cur['title']}"
@@ -540,6 +542,7 @@ class TrackEditor(QDialog):
             if ans == QMessageBox.Cancel:
                 return
             if ans == QMessageBox.Yes:
+                self._log_pick(t, pk, True)
                 self._shift_grid_to(pk["time"])
                 bar = self.canvas.bar_at(pk["time"])
                 self._set_drop(bar)
@@ -548,8 +551,20 @@ class TrackEditor(QDialog):
             bar = pk.get("bar_alt", pk["bar"])
         else:
             bar = pk["bar"]
+        self._log_pick(t, pk, False)
         self._set_drop(bar)
         self._after_pick(bar, pk["reason"])
+
+    def _log_pick(self, t_click, pk, grid_fixed):
+        try:
+            editlog.log("drop_pick", self.raw,
+                        before={"auto_drop_bar": None if self.raw.get("first_drop_bar") is None
+                                else self.raw["first_drop_bar"] + 1},
+                        after={"click_offset_beats": round((t_click - pk["time"]) / self.res["period"], 2),
+                               "snapped_bar": pk["bar"] + 1, "on_bar": pk["on_bar"], "grid_fixed": grid_fixed,
+                               "reason": pk["reason"]})
+        except Exception as e:
+            print("edit log:", e)
 
     def _after_pick(self, bar, reason):
         t = self.res["bar_times"][bar] if bar < len(self.res["bar_times"]) else 0
@@ -578,7 +593,18 @@ class TrackEditor(QDialog):
         else:
             an.save_edits(self.path, self._edits())
         self.stop()
-        self.saved.emit(self.path, an.analyze_cached(self.path))
+        final = an.analyze_cached(self.path)
+        try:
+            diff = editlog.editor_diff(self.raw, final)
+            if diff:
+                fd = self.raw.get("first_drop_bar")
+                editlog.log("editor_save", self.raw,
+                            before={"bpm": self.raw["bpm"], "drop_bar": None if fd is None else fd + 1,
+                                    "sections": " › ".join(f"{x['label']}@{x['start_bar'] + 1}" for x in self.raw["sections"])},
+                            after=diff, review=bool(getattr(self, "_review", None)))
+        except Exception as e:
+            print("edit log:", e)
+        self.saved.emit(self.path, final)
         self.accept()
 
     # ------------------------------------------------------------ playback

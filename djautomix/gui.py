@@ -20,6 +20,7 @@ from .analysis import analyze_cached
 from .planner import Settings, STYLES, STYLE_HELP, FX, FEELS, KEY_MODES, build_plan, snap_targets
 from . import renderer, updater, stems as stem_mod
 from . import analysis as an
+from . import editlog
 
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".aiff", ".aif", ".opus", ".wma"}
 SECTION_COLORS = {
@@ -356,6 +357,86 @@ class Timeline(QWidget):
             p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
 
 
+# =============================================================== edit report
+class ReportDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit report - what you adjust by hand")
+        self.resize(1100, 720)
+        lay = QVBoxLayout(self)
+        self.entries = editlog.read_all()
+        rows, sug, self.md = editlog.summarize(self.entries)
+        lay.addWidget(QLabel(f"<b>{len(self.entries)}</b> manual adjustments logged. Patterns that repeat are "
+                             "good candidates for automating."))
+        lay.addWidget(QLabel("<b>Could be automated</b>"))
+        sl = QLabel("<br>".join(f"• {x}" for x in sug) or "<span style='color:#7b8494'>Not enough repeats yet - "
+                    "keep using the editor, drags and overrides and check back.</span>")
+        sl.setWordWrap(True)
+        sl.setStyleSheet("QLabel { background:#1d2230; border-radius:6px; padding:8px; }")
+        lay.addWidget(sl)
+        lay.addWidget(QLabel("<b>Repeated adjustments</b>"))
+        t1 = QTableWidget(len(rows), 3)
+        t1.setHorizontalHeaderLabels(["Area", "Pattern", "Times"])
+        for r, (a, p, n) in enumerate(rows):
+            for c, v in enumerate((a, p, str(n))):
+                t1.setItem(r, c, QTableWidgetItem(v))
+        t1.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        t1.verticalHeader().setVisible(False)
+        t1.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        lay.addWidget(t1, 1)
+        lay.addWidget(QLabel("<b>Log</b> (before = what the app chose, after = your change)"))
+        ent = list(reversed(self.entries[-500:]))
+        t2 = QTableWidget(len(ent), 5)
+        t2.setHorizontalHeaderLabels(["When", "What", "Song", "Before", "After"])
+        for r, e in enumerate(ent):
+            vals = (e["ts"], e["kind"].replace("_", " "), e["track"].get("title", ""),
+                    editlog._short(e.get("before")), editlog._short(e.get("after")))
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                it.setToolTip(v)
+                t2.setItem(r, c, it)
+        t2.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        t2.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        t2.verticalHeader().setVisible(False)
+        t2.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        lay.addWidget(t2, 2)
+        bot = QHBoxLayout()
+        b = QPushButton("Copy report")
+        b.setToolTip("Copies a Markdown summary you can paste anywhere (e.g. to Claude)")
+        b.clicked.connect(lambda: (QApplication.clipboard().setText(self.md), b.setText("Copied ✓")))
+        bot.addWidget(b)
+        b2 = QPushButton("Export…")
+        b2.clicked.connect(self.export)
+        bot.addWidget(b2)
+        bot.addStretch()
+        b3 = QPushButton("Clear log")
+        b3.clicked.connect(self.clear)
+        bot.addWidget(b3)
+        b4 = QPushButton("Close")
+        b4.setObjectName("primary")
+        b4.clicked.connect(self.accept)
+        bot.addWidget(b4)
+        lay.addLayout(bot)
+
+    def export(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export edit report",
+                                              os.path.join(os.path.expanduser("~"), "DJ AutoMix edit report.md"),
+                                              "Markdown (*.md)")
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(self.md)
+        import json
+        with open(os.path.splitext(path)[0] + ".json", "w", encoding="utf-8") as f:
+            json.dump(self.entries, f, indent=1, default=float)
+        QMessageBox.information(self, APP_NAME, f"Saved:\n{path}\n(and the raw log as .json next to it)")
+
+    def clear(self):
+        if QMessageBox.question(self, APP_NAME, "Clear the edit log? The report starts over.") == QMessageBox.Yes:
+            editlog.clear()
+            self.accept()
+
+
 # =============================================================== main window
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -401,7 +482,11 @@ class MainWindow(QMainWindow):
         rm.addSeparator()
         rm.addAction("Reset everything", lambda: (self.reset_settings(), self.reset_overrides(), self.reset_edits()))
         self.btn_reset.setMenu(rm)
+        self.btn_report = QPushButton("📊 Edit report")
+        self.btn_report.setToolTip("See what you change by hand most often (before → after), so it can be automated")
+        self.btn_report.clicked.connect(self.show_report)
         top.addWidget(self.btn_add)
+        top.addWidget(self.btn_report)
         top.addWidget(self.btn_reset)
         top.addWidget(self.btn_update)
         lay.addLayout(top)
@@ -833,6 +918,10 @@ class MainWindow(QMainWindow):
         self.timeline.set_plan(None)
         self.ttable.setRowCount(0)
 
+    # ------------------------------------------------------------ edit report
+    def show_report(self):
+        ReportDialog(self).exec()
+
     # ------------------------------------------------------------ AI add-on
     def _refresh_ai_button(self):
         m = QMenu(self)
@@ -1067,8 +1156,22 @@ class MainWindow(QMainWindow):
         self.ttable.resizeColumnsToContents()
         self.ttable.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
 
+    def _track_of(self, path):
+        it = self._item(path)
+        return it["analysis"] if it else None
+
     def _song_moved(self, i, a_bar):
         t = self.plan["transitions"][i]
+        try:
+            A = self.plan["tracks"][i]["track"]
+            editlog.log("timeline_drag", self.plan["tracks"][i + 1]["track"],
+                        before={"a_bar": t["a_bar"], "where": editlog.describe_bar(A, t["a_bar"]),
+                                "placed_by": "you" if t.get("user_placed") else "app"},
+                        after={"a_bar": int(a_bar), "where": editlog.describe_bar(A, int(a_bar))},
+                        style=STYLES.get(t["style"]), anchor=t.get("b_anchor_label"),
+                        prev_track=editlog._track_ctx(A))
+        except Exception as e:
+            print("edit log:", e)
         key = (t["from_path"], t["to_path"])
         self.overrides.setdefault(key, {})["a_bar"] = int(a_bar)
         self.status.setText(f"Moved: {t['to']} now lines up at {t['from']} bar {a_bar + 1}. "
@@ -1082,6 +1185,15 @@ class MainWindow(QMainWindow):
         self.replan()
 
     def set_override(self, key, field, value):
+        try:
+            t = next((x for x in (self.plan or {}).get("transitions", []) if (x["from_path"], x["to_path"]) == key), None)
+            if t is not None and value != "auto" and value != t[field]:
+                names = STYLES if field == "style" else FX
+                editlog.log("override", t and self._track_of(t["to_path"]), field=field,
+                            before=names.get(t[field], t[field]), after=names.get(value, value),
+                            transition=f"{t['from']} → {t['to']}")
+        except Exception as e:
+            print("edit log:", e)
         ov = self.overrides.setdefault(key, {})
         if value == "auto":
             ov.pop(field, None)
@@ -1209,7 +1321,25 @@ class MainWindow(QMainWindow):
             path += "." + flt.split("*.")[1].rstrip(")")
         self._start_render(path, self._exported)
 
+    def _log_export(self):
+        try:
+            cur, d = self.settings(), Settings()
+            diff = {}
+            for k in vars(d):
+                if k == "overrides":
+                    continue
+                a, b = getattr(cur, k), getattr(d, k)
+                if a != b:
+                    diff[k] = sorted(a) if isinstance(a, set) else a
+            editlog.log("export", None, before=None, after=diff,
+                        songs=len(self.plan["tracks"]), minutes=round(self.plan["duration"] / 60, 1),
+                        overrides=sum(len(v) for v in self.overrides.values()),
+                        styles=[t["label"] for t in self.plan["transitions"]])
+        except Exception as e:
+            print("edit log:", e)
+
     def _exported(self, path):
+        self._log_export()
         self.status.setText(f"Exported {os.path.basename(path)} (+ tracklist and .cue)")
         QMessageBox.information(self, APP_NAME, f"Mix exported:\n{path}\n\nA tracklist (.txt) and CUE sheet were saved next to it.")
 
