@@ -19,7 +19,9 @@ from PySide6.QtWidgets import (
 
 from . import __version__, APP_NAME
 from .analysis import analyze_cached
-from .planner import Settings, STYLES, STYLE_HELP, FX, FEELS, KEY_MODES, build_plan, snap_targets
+from .planner import Settings, STYLES, STYLE_HELP, FX, FEELS, KEY_MODES, build_plan, snap_targets, time_to_bar
+from . import splice
+from .visualizer import Visualizer
 from . import renderer, updater, stems as stem_mod
 from . import analysis as an
 from . import editlog
@@ -614,6 +616,8 @@ class MainWindow(QMainWindow):
         self.render_worker = None
         self.pending = []
         self.player = None
+        self.live_queue = []     # dropped while the mix plays, still analyzing -> go in next
+        self.live_added = set()  # songs added live that haven't started yet (later drops queue behind them)
         self._replan_timer = QTimer(self, singleShot=True, interval=250, timeout=self.replan)
         self._build_ui()
         self._init_player()
@@ -730,6 +734,12 @@ class MainWindow(QMainWindow):
         split.addWidget(tlw)
         split.setSizes([380, 480])
 
+        # visualizer
+        self.vis = Visualizer()
+        lay.addWidget(self.vis)
+        self.vis_timer = QTimer(self, interval=33, timeout=self._vis_tick)
+        self.vis_timer.start()
+
         # transport
         bot = QHBoxLayout()
         self.btn_preview = QPushButton("▶ Play mix")
@@ -807,6 +817,11 @@ class MainWindow(QMainWindow):
         f1.addRow(self.k_slide)
         f1.addRow("Slide", self.c_slide)
         f1.addRow("Max tempo change", self.s_stretch)
+        self.k_settle = QCheckBox("Back to each song's own tempo && key after the blend")
+        self.k_settle.setChecked(True)
+        self.k_settle.setToolTip("Songs are beat- and key-matched only while they overlap, then glide back to\n"
+                                 "their native BPM and key (and from there slide toward the next song).")
+        f1.addRow(self.k_settle)
         f1.addRow(self.k_keylock)
         self.k_level = QCheckBox("Level matching (even out song volumes)")
         self.k_level.setChecked(True)
@@ -907,7 +922,7 @@ class MainWindow(QMainWindow):
             wdg.currentIndexChanged.connect(self.settings_changed)
         for wdg in [self.s_bpm, self.s_stretch, self.s_seed, self.s_keymax]:
             wdg.valueChanged.connect(self.settings_changed)
-        for wdg in [self.k_slide, self.k_keylock, self.k_effects, self.k_level, *self.k_styles.values(), *self.k_fx.values()]:
+        for wdg in [self.k_slide, self.k_settle, self.k_keylock, self.k_effects, self.k_level, *self.k_styles.values(), *self.k_fx.values()]:
             wdg.toggled.connect(self.settings_changed)
         self.sl_fx.valueChanged.connect(self.settings_changed)
         return box
@@ -918,6 +933,7 @@ class MainWindow(QMainWindow):
             tempo_mode=self.c_tempo.currentData(),
             fixed_bpm=self.s_bpm.value(),
             slide=self.k_slide.isChecked(),
+            settle_native=self.k_settle.isChecked(),
             slide_bars=self.c_slide.currentData(),
             max_stretch=self.s_stretch.value() / 100.0,
             keylock=self.k_keylock.isChecked(),
@@ -952,6 +968,7 @@ class MainWindow(QMainWindow):
         for k, cb in self.k_styles.items():
             cb.setEnabled(not classic or k in ("blend", "build_blend", "fade"))
         self.s_keymax.setEnabled(self.k_keylock.isChecked() and self.c_key.currentData() != "off")
+        self.k_settle.setEnabled(self.c_tempo.currentData() != "fixed")
         self._replan_timer.start()
 
     # ------------------------------------------------------------ drag & drop
@@ -980,8 +997,13 @@ class MainWindow(QMainWindow):
         new = [os.path.abspath(p) for p in found if os.path.abspath(p) not in have]
         if not new:
             return
+        live = self._live_active()
         for p in new:
-            self.items.append({"path": p, "analysis": None, "status": "Queued"})
+            self.items.append({"path": p, "analysis": None, "status": "Queued → plays next" if live else "Queued"})
+            if live:
+                self.live_queue.append(p)
+        if live:
+            self.status.setText(f"Analyzing {len(new)} song(s); they'll mix in next without stopping the music.")
         self.refresh_table()
         self.pending += new
         self._start_analysis()
@@ -994,9 +1016,11 @@ class MainWindow(QMainWindow):
         batch, self.pending = self.pending, []
         for it in self.items:
             if it["path"] in batch:
-                it["status"] = "Analyzing…"
+                it["status"] = "Analyzing… (plays next)" if it["path"] in self.live_queue else "Analyzing…"
         self.refresh_table()
         workers = max(1, min(len(batch), (os.cpu_count() or 2) - 1))
+        if self._live_active():
+            workers = 1          # leave CPU for the live mix so playback doesn't stutter
         self.analyzer = AnalyzeWorker(batch, workers)
         self.analyzer.result.connect(self._analyzed)
         self.analyzer.failed.connect(self._analysis_failed)
@@ -1013,9 +1037,15 @@ class MainWindow(QMainWindow):
             it["analysis"] = res
             it["status"] = "Ready"
         self.refresh_table()
+        if path in self.live_queue:
+            self.live_queue.remove(path)
+            self._live_insert(path)
+            return
         self._replan_timer.start()
 
     def _analysis_failed(self, path, err):
+        if path in self.live_queue:
+            self.live_queue.remove(path)
         it = self._item(path)
         if it:
             it["status"] = "Error: " + err[:80]
@@ -1078,6 +1108,8 @@ class MainWindow(QMainWindow):
 
     def clear_all(self):
         self.items = []
+        self.live_queue = []
+        self.live_added = set()
         self.plan = None
         self.overrides = {}
         self.track_overrides = {}
@@ -1199,7 +1231,7 @@ class MainWindow(QMainWindow):
                 break
 
     def reset_settings(self):
-        widgets = [self.c_order, self.c_tempo, self.s_bpm, self.k_slide, self.c_slide, self.s_stretch,
+        widgets = [self.c_order, self.c_tempo, self.s_bpm, self.k_slide, self.k_settle, self.c_slide, self.s_stretch,
                    self.k_keylock, self.k_level, self.c_droplen, self.c_key, self.s_keymax, self.c_feel, self.c_drops, self.c_stems,
                    self.c_len, self.sl_fx, self.s_seed, self.k_effects, *self.k_styles.values(), *self.k_fx.values()]
         for w in widgets:
@@ -1209,6 +1241,7 @@ class MainWindow(QMainWindow):
         self.c_tempo.setCurrentIndex(self.c_tempo.findData(d.tempo_mode))
         self.s_bpm.setValue(d.fixed_bpm)
         self.k_slide.setChecked(d.slide)
+        self.k_settle.setChecked(d.settle_native)
         self.c_slide.setCurrentIndex(self.c_slide.findData(d.slide_bars))
         self.s_stretch.setValue(int(round(d.max_stretch * 100)))
         self.k_keylock.setChecked(d.keylock)
@@ -1320,6 +1353,8 @@ class MainWindow(QMainWindow):
                 note += f" · key: {t['key_note']}"
             if t.get("user_placed"):
                 note = "📌 placed by you · " + note
+            elif t.get("live_placed"):
+                note = "➕ pushed later so it could join live · " + note
             self.ttable.setItem(r, 5, QTableWidgetItem(note))
         self.ttable.resizeColumnsToContents()
         self.ttable.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -1396,6 +1431,110 @@ class MainWindow(QMainWindow):
         if field == "style":
             ov.pop("fx", None)
         self._replan_timer.start()
+
+    # ------------------------------------------------------------ live add (drop while playing)
+    def _live_active(self):
+        return bool(self.player and self.player.stream is not None and self.plan)
+
+    def _live_insert(self, path):
+        """A song dropped during playback finished analyzing: put it in as the next
+        song without re-generating or interrupting what's playing."""
+        it = self._item(path)
+        if not (it and it["analysis"]):
+            return
+        if not self._live_active() or path in [P["track"]["path"] for P in self.plan["tracks"]]:
+            self._replan_timer.start()
+            return
+        new = it["analysis"]
+        for _ in range(3):
+            old = self.plan
+            F = self.player.frontier() + 0.25
+            tracks = [P["track"] for P in old["tracks"]]
+            try:
+                res = splice.plan_insert(old, tracks, new, self.settings(), F,
+                                         queued={p for p in self.live_added})
+            except Exception as e:
+                traceback.print_exc()
+                res = None
+            if res is None:
+                break
+            plan, j, added = res
+            if self.player.splice_plan(plan, F):
+                self.overrides.update({k: dict(v) for k, v in added.items()})
+                self._adopt_live_plan(plan, path, j)
+                return
+            # playback rendered past F while we were planning: try again from the new frontier
+        # no room left (the mix is ending): add it at the end and restart from the playhead
+        self.items = [x for x in self.items if x["path"] != path] + [it]
+        self._keep_order(self.plan)
+        self.replan()
+        self.status.setText(f"Added {new['title']} at the end of the mix (too close to the end to slide it in seamlessly).")
+
+    def _keep_order(self, plan):
+        """Make the song list follow the mix order and switch ordering to 'keep',
+        so a later re-plan can't reshuffle what's already playing."""
+        if plan:
+            order = [P["track"]["path"] for P in plan["tracks"]]
+            rank = {p: i for i, p in enumerate(order)}
+            self.items.sort(key=lambda x: rank.get(x["path"], len(order)))
+        if self.c_order.currentData() != "keep":
+            self.c_order.blockSignals(True)
+            self.c_order.setCurrentIndex(self.c_order.findData("keep"))
+            self.c_order.blockSignals(False)
+
+    def _adopt_live_plan(self, plan, path, j):
+        self.plan = plan
+        self._keep_order(plan)
+        self.live_added.add(path)
+        it = self._item(path)
+        if it:
+            it["status"] = "Ready"
+        self.timeline.set_plan(plan)
+        self.refresh_table()
+        self.fill_transitions()
+        A = plan["tracks"][j]["track"]["title"]
+        t = plan["transitions"][j]
+        self.status.setText(f"➕ {plan['tracks'][j + 1]['track']['title']} joins after {A} "
+                            f"({STYLES[t['style']]}, starts mixing in at {fmt(t['mix_start'])}). "
+                            f"Mix is now {fmt(plan['duration'])}.")
+
+    # ------------------------------------------------------------ visualizer
+    def _vis_tick(self):
+        if not (self.player and self.player.stream is not None and self.plan):
+            self.vis.feed(None, {"queued": len(self.live_queue)} if self.live_queue else None)
+            return
+        t = self.player.position()
+        samples = self.player.audio_at(t) if self.player.playing else None
+        plan = self.plan
+        trs = plan["transitions"]
+        i = sum(1 for x in trs if x["mix_anchor"] <= t)
+        i = min(i, len(plan["tracks"]) - 1)
+        P = plan["tracks"][i]
+        tr = P["track"]
+        info = {"now": tr["title"], "queued": len(self.live_queue)}
+        for p in list(self.live_added):
+            q = next((Q for Q in plan["tracks"] if Q["track"]["path"] == p), None)
+            if q is None or splice.track_start(q) <= t:
+                self.live_added.discard(p)        # it has started: later drops may go after it
+        try:
+            nat = float(P["tmap"].mix_to_nat(t))
+            per = tr["period"]
+            beats = (nat - tr["bar_times"][0]) / per
+            info["beat_phase"] = beats % 1.0
+            info["beat_in_bar"] = int(np.floor(beats)) % 4
+            bar = time_to_bar(tr, nat)
+            sec = next((x for x in tr["sections"] if x["start_bar"] <= bar < x["end_bar"]), None)
+            if sec:
+                info["section"] = sec["label"]
+                info["color"] = SECTION_COLORS.get(sec["label"], "#3b82f6")
+            info["bpm"] = P["eff_bpm"] * P["tmap"].speed_at(nat)
+            info["key"] = tr.get("camelot")
+        except Exception:
+            pass
+        if i < len(trs):
+            info["next"] = trs[i]["to"]
+            info["next_in"] = trs[i]["mix_start"] - t
+        self.vis.feed(samples, info)
 
     # ------------------------------------------------------------ render / play
     def _init_player(self):

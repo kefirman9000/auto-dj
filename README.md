@@ -69,6 +69,14 @@ Separation only runs around transitions.
 
 **📊 Edit report:** every manual adjustment is logged as *what the app chose → what you changed it to*: BPM and bar-1 fixes, drop moves (how many bars, earlier/later, where the real drop was), section edges and relabels, smart drop picks, timeline drags (described musically, e.g. "later within A's drop, +8 bars"), style/effect overrides, and the settings you export with. The report counts repeated patterns and suggests what to automate (e.g. "Drops are usually picked too early by ~8 bars"). **Copy report** gives a Markdown summary to share; **Export…** saves it plus the raw JSON log.
 
+**Add songs while it plays:** drop a song onto the window during playback and it's analyzed in the background, then slotted in as the **next** song. Nothing you've heard (or that's already buffered) is re-generated and the music never stops. If the playing song's tempo, key or levels need to change to set up the new transition, they glide there instead of jumping. Drop several and they queue up in the order you dropped them.
+
+**Tempo & key settle back:** songs are beat- and key-matched only while they overlap. After the blend, each song glides back to its own BPM and key, then slides toward the next song when its transition comes. Untick *Back to each song's own tempo & key after the blend* to keep the old behavior.
+
+**Smart entry levels:** an incoming song doesn't do a quick fade up from silence. The app picks the level it comes in at on the phrase (sitting ~8 dB under what the playing song is doing: a sparse intro over a full drop comes in higher, a busy intro over a quiet breakdown lower), then rides it up over the blend.
+
+**Visualizer:** a live spectrum strip under the timeline, tinted by the section that's playing, pulsing on the beat, with now playing / up next readouts and a countdown to the next mix.
+
 **Live playback:** **▶ Play mix** mixes on the fly from the playhead (a few seconds ahead of what you hear), with no waiting for a full render. Click the timeline to jump, use **⏮ / ⏭** to hop between transitions, and change any setting while listening: it applies right away. Live preview uses the fast built-in stems; **Export** renders the full-quality mix (with AI stems if chosen).
 
 **Housekeeping:** no preview files are written. Leftover temp files are cleaned automatically, and **↺ Reset → Clean up temporary files** / **Clear analysis cache** free space on demand.
@@ -101,6 +109,8 @@ djautomix/gui.py        PySide6 interface
 djautomix/stems.py      stem separation (built-in DSP / Demucs AI)
 djautomix/editor.py     section, beat-grid and drop editor
 djautomix/live.py       live (streaming) mix playback
+djautomix/splice.py     adding songs to a playing mix (seamless plan hot-swap)
+djautomix/visualizer.py live spectrum / beat visualizer
 djautomix/cleanup.py    temp-file housekeeping
 djautomix/editlog.py    before/after edit log + pattern report
 djautomix/updater.py    GitHub Releases self-updater + AI add-on lookup

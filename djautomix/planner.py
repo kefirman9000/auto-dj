@@ -104,6 +104,13 @@ class Settings:
     level_match: bool = True            # match perceived loudness (LUFS) of what's actually played
     overrides: dict = field(default_factory=dict)   # {(pathA, pathB): {"style":..,"fx":..}}
     track_overrides: dict = field(default_factory=dict)  # {path: {"fade_in_bars", "fade_out_bars", "end_bar"}}
+    # live insert: {path: {"nat": t, "pts": [...]}} keeps a playing song's tempo curve as it
+    # already sounded up to native time t; any new tempo change glides from there
+    locks: dict = field(default_factory=dict)
+    # after each blend, glide the new song back to its own tempo and key (it's only
+    # stretched / transposed while the two songs overlap)
+    settle_native: bool = True
+    settle_bars: int = 16
 
 
 # ------------------------------------------------------------ key helpers
@@ -398,6 +405,37 @@ class Planner:
         loud = 10 * np.log10(np.mean(10 ** (top / 10)) + 1e-12)
         return float(np.clip(self.TARGET_LUFS - loud, -12, 12))
 
+    @staticmethod
+    def _rel_db(tr, nat_t, bars=4):
+        """Loudness of `bars` bars from native time nat_t, relative to the song's
+        loud part (its drop), in dB. None for analyses without per-bar loudness."""
+        lufs = tr.get("bar_lufs")
+        if not lufs:
+            return None
+        v = np.array(lufs, float)
+        ref = 10 * np.log10(np.mean(10 ** (np.sort(v)[len(v) // 2:] / 10)) + 1e-12)
+        b = int(np.clip(time_to_bar(tr, nat_t), 0, len(v) - 1))
+        seg = v[b:b + bars]
+        return float(10 * np.log10(np.mean(10 ** (seg / 10)) + 1e-12) - ref)
+
+    def _entry_level(self, A, B, T0, b_nat0):
+        """How loud the incoming song should already be when it comes in on the
+        phrase: sit ~8 dB under what A is doing right then. A sparse intro over a
+        full drop can come in fairly high; a busy intro over a quiet breakdown
+        starts low. Then it rides up from there (never a quick fade from silence)."""
+        a_rel = self._rel_db(A["track"], float(A["tmap"].mix_to_nat(T0)))
+        b_rel = self._rel_db(B, b_nat0)
+        if a_rel is None or b_rel is None:
+            return 0.35
+        return float(np.clip(10 ** ((a_rel - 8.0 - b_rel) / 20), 0.12, 0.75))
+
+    @staticmethod
+    def _rise(t0, t1, g, top, beat):
+        """Come in at level g on the phrase (one-beat lift so it doesn't click), then ride up to `top` by t1."""
+        ta = t0 + min(beat, max(0.0, (t1 - t0) * 0.25))
+        g = min(g, top)
+        return [(t0, 0.0)] + curve(ta, max(ta, t1), g, top, "in")
+
     def _drop_exit(self, A):
         """One-drop mode: the drop this song is playing now, and the bar where we
         leave it (drop end, capped to max_drop_bars from the drop start)."""
@@ -473,7 +511,19 @@ class Planner:
     def _transition(self, A, B, ov, last_style):
         s = self.s
         a = A["track"]
-        s_in = self._speed_now(A)
+        lock = s.locks.get(a["path"])
+        floor = A["in_end"]
+        if lock:
+            # this song is already playing: keep what's been heard, change tempo only after it
+            floor = max(A["in_end"], float(lock["nat"]))
+            lp = sorted(lock["pts"])
+            s_lock = float(np.interp(floor, [p[0] for p in lp], [p[1] for p in lp]))
+            A["speed_pts"] = [p for p in lp if p[0] < floor - 1e-9] + [(floor, s_lock)]
+        settle = A.get("settle")                 # (native start, native end) of A's glide back to native tempo
+        if settle and settle[1] <= floor + 1e-9:
+            settle = None                        # already done
+        s_cur = float(np.interp(floor, [p[0] for p in sorted(A["speed_pts"])], [p[1] for p in sorted(A["speed_pts"])]))
+        s_in = 1.0 if settle else self._speed_now(A)
         T_in = A["eff_bpm"] * s_in          # tempo A is currently playing at
         # tempo for the transition
         if s.tempo_mode == "fixed":
@@ -509,6 +559,8 @@ class Planner:
             geo["pre"] = int(geo["roll"])
         if ov.get("a_bar") is not None:
             geo = self._apply_position(geo, int(ov["a_bar"]), A, B)
+            if ov.get("live"):
+                geo["user_placed"] = False
         a_anchor, b_anchor, pre, post = geo["a_anchor"], geo["b_anchor"], geo["pre"], geo["post"]
         tA = bar_time(a, a_anchor)
         tB = bar_time(B, b_anchor)
@@ -519,21 +571,39 @@ class Planner:
         # A must reach s_out by the start of the overlap / fx region
         region_bars = max(pre, geo.get("fx_bars", 0))
         t_os = tA - region_bars * mixbar * s_out
-        pts = [p for p in A["speed_pts"] if p[0] <= A["in_end"] + 1e-9]
+        pts = [p for p in A["speed_pts"] if p[0] <= floor + 1e-9]
         if not pts:
-            pts = [(A["play_from"], s_in)]
-        if pts[-1][0] < A["in_end"]:
-            pts.append((A["in_end"], s_in))
+            pts = [(A["play_from"], s_cur)]
+        if pts[-1][0] < floor:
+            pts.append((floor, s_cur))
+        base_end = floor
+        if settle:
+            a_bar_nat0 = 4 * a["period"] / A["mult"]
+            if t_os - settle[1] >= (2 * a_bar_nat0 if abs(s_out - s_in) > 1e-9 else 0):
+                pts.append((settle[1], 1.0))     # back at its own tempo before the next slide
+                base_end = settle[1]
+            elif t_os - floor >= 2 * a_bar_nat0:
+                pts.append((t_os, s_out))        # no room: one glide straight to the next tempo
+                settle, s_in, base_end = None, s_out, t_os
+            else:
+                s_in = s_cur
+                settle = None
         if abs(s_out - s_in) > 1e-9:
             a_bar_nat = 4 * a["period"] / A["mult"]
             if s.slide_bars > 0:
-                r0 = max(A["in_end"], t_os - s.slide_bars * a_bar_nat * 4 / 4)
+                r0 = max(base_end, t_os - s.slide_bars * a_bar_nat * 4 / 4)
             else:
-                r0 = A["in_end"]
-            if t_os - r0 < 2 * a_bar_nat:
+                r0 = base_end
+            if lock:
+                # glide over at least 8 bars from where the song is now, never jump
+                r0 = min(r0, max(floor, t_os - 8 * a_bar_nat))
+            if t_os - r0 < 2 * a_bar_nat and settle:
+                # no room after the settle glide: glide straight from where A is to the target
+                pts = [p for p in pts if p[0] <= floor + 1e-9] + [(t_os, s_out)]
+            elif t_os - r0 < 2 * a_bar_nat:
                 # no room to slide: keep tempo and re-evaluate B at A's tempo
                 s_out = s_in
-                T = T_in
+                T = A["eff_bpm"] * s_in
                 sB = T / (B["bpm"] * mB)
                 if abs(sB - 1) > s.max_stretch:
                     sB = 1.0
@@ -577,17 +647,21 @@ class Planner:
         Ae, Be = A["env"], bplan["env"]
 
         stems = s.stems != "off"
+        g = self._entry_level(A, B, T0, bar_time(B, 0) if loop else b_from)
+        rise = lambda t0, t1, top: self._rise(t0, t1, g * top, top, beat)
         if style in ("blend", "build_blend"):
             # DJ-style blend (not a crossfade): B's channel comes up on the phrase
             # with its bass cut, both tracks ride together, bass swap on the
             # phrase, and A only leaves over the last stretch.
             Ts = Tm - geo["swap"] * mixbar
-            up = T0 + min(2 * mixbar, 0.25 * (Ts - T0))        # B fader up over ~2 bars
+            up = T0 + min(2 * mixbar, 0.25 * (Ts - T0))        # A starts making room
+            ride_end = T0 + max(2 * mixbar, 0.6 * (Ts - T0))   # B rides up from its entry level until here
+            ride_end = min(ride_end, Ts - beat)
             a_out = Ts + 0.5 * (Tm - Ts)                       # A holds, then leaves
             ride = 0.85                                        # both up: trim a little so it doesn't get louder
             if stems:
-                Be["music"] += curve(T0, up, 0.0, ride, "in") + [(Ts, ride), (Ts + beat, 1.0)]
-                Be["drums"] += curve(T0, up, 0.0, 0.6, "in") + [(Ts - beat * 0.5, 0.6), (Ts + beat * 0.5, 1.0)]
+                Be["music"] += rise(T0, ride_end, ride) + [(Ts, ride), (Ts + beat, 1.0)]
+                Be["drums"] += rise(T0, ride_end, 0.6) + [(Ts - beat * 0.5, 0.6), (Ts + beat * 0.5, 1.0)]
                 Be["bass"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
                 Be["vocals"] += [(Ts, 0.0)] + curve(Ts, a_out + beat * 2, 0.0, 1.0, "in")[1:]
                 Ae["drums"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
@@ -595,19 +669,19 @@ class Planner:
                 Ae["vocals"] += curve(Ts - 2 * mixbar, Ts, 1.0, 0.0, "out")
                 Ae["music"] += [(up, 1.0), (up + mixbar, ride), (a_out, ride)] + curve(a_out, Tm, ride, 0.0, "out")[1:]
             else:
-                Be["hi"] += curve(T0, up, 0.0, ride, "in") + [(Ts, ride), (Ts + beat, 1.0)]
+                Be["hi"] += rise(T0, ride_end, ride) + [(Ts, ride), (Ts + beat, 1.0)]
                 Be["lo"] += [(Ts - beat * 0.5, 0.0), (Ts + beat * 0.5, 1.0)]
                 Ae["lo"] += [(Ts - beat * 0.5, 1.0), (Ts + beat * 0.5, 0.0)]
                 Ae["hi"] += [(up, 1.0), (up + mixbar, ride), (a_out, ride)] + curve(a_out, Tm, ride, 0.0, "out")[1:]
         elif style == "fade":
             Ae["vol"] += curve(Tm, T1, 1.0, 0.0, "out")
-            Be["vol"] += curve(Tm, Tm + (T1 - Tm) * 0.7, 0.0, 1.0, "in")
+            Be["vol"] += rise(Tm, Tm + (T1 - Tm) * 0.7, 1.0)
         elif style == "stem_swap":
             # phrase-by-phrase handover: drums -> bass -> vocals -> music
             q = max(1, (pre // 4) // 4 * 4) if pre >= 16 else max(1, pre // 4)
             S1, S2, S3 = T0 + q * mixbar, T0 + 2 * q * mixbar, T0 + 3 * q * mixbar
-            Be["music"] += curve(T0, S3, 0.0, 1.0, "in")
-            Be["drums"] += curve(T0, S1, 0.0, 0.35, "in") + [(S1 + beat * 0.5, 1.0)]
+            Be["music"] += rise(T0, S3, 1.0)
+            Be["drums"] += rise(T0, S1, 0.35) + [(S1 + beat * 0.5, 1.0)]
             Ae["drums"] += [(S1 - beat * 0.5, 1.0), (S1 + beat * 0.5, 0.0)]
             Be["bass"] += [(S2 - beat * 0.5, 0.0), (S2 + beat * 0.5, 1.0)]
             Ae["bass"] += [(S2 - beat * 0.5, 1.0), (S2 + beat * 0.5, 0.0)]
@@ -616,9 +690,9 @@ class Planner:
             Ae["music"] += curve(S3, Tm, 1.0, 0.0, "out")
         elif style == "double_drop":
             if stems:
-                Be["drums"] += curve(T0, Tm, 0.0, 0.5, "in") + [(Tm, 1.0)]
+                Be["drums"] += rise(T0, Tm, 0.5) + [(Tm, 1.0)]
                 Be["bass"] += [(Tm - 0.03, 0.0), (Tm, 1.0)]
-                Be["music"] += curve(T0, Tm, 0.0, 1.0, "in")
+                Be["music"] += rise(T0, Tm, 1.0)
                 Be["vocals"] += [(Tm, 0.0)] + curve(Tm, T1, 0.0, 1.0, "in")[1:]
                 Ae["drums"] += [(Tm - 0.03, 1.0), (Tm, 0.0)]
                 Ae["bass"] += [(Tm - 0.03, 1.0), (Tm, 0.0)]
@@ -627,16 +701,16 @@ class Planner:
             else:
                 Ae["lo"] += [(Tm - beat * 0.25, 1.0), (Tm, 0.0)]
                 Ae["hi"] += curve(Tm, T1, 1.0, 0.0, "out")
-                Be["hi"] += curve(T0, Tm, 0.0, 1.0, "in")
+                Be["hi"] += rise(T0, Tm, 1.0)
                 Be["lo"] += [(Tm - 0.02, 0.0), (Tm, 1.0)]
         elif style == "bridge" and fx != "echo":
             A["filters"].append({"kind": "lp", "points": curve(Tm, T1, 18000.0, 250.0, "exp")})
             Ae["vol"] += curve(Tm, T1, 1.0, 0.0, "out")
-            Be["hi"] += curve(Tm, Tm + 4 * mixbar, 0.2, 1.0, "in")
+            Be["hi"] += curve(Tm, Tm + 4 * mixbar, max(0.2, g), 1.0, "in")
             Be["lo"] += curve(Tm, T1, 0.0, 1.0, "in")
         elif style in ("drop_to_drop", "build_swap", "echo_out") and pre > 0:
             # pre-roll: B's build/intro rises underneath, high-passed, then B lands on the anchor
-            Be["vol"] += curve(T0, Tm, 0.0, 0.85, "in") + [(Tm, 1.0)]
+            Be["vol"] += rise(T0, Tm, 0.85) + [(Tm, 1.0)]
             Be["lo"] += [(Tm - 0.03, 0.0), (Tm, 1.0)]
             bplan["filters"].append({"kind": "hp", "points": curve(T0, Tm - 0.05, 2500.0, 120.0, "exp") + [(Tm, 20.0)]})
             Ae["vol"] += curve(Tm - min(pre, 4) * mixbar, Tm, 1.0, 0.75, "lin")
@@ -689,7 +763,8 @@ class Planner:
             a_key = shift_camelot(a["camelot"], a_semis)
             b_start_mix = min([b_mix_start] + [ax["mix_start"] for ax in bplan.get("aux", []) if "mix_start" in ax]
                               + [float(ax["tmap"].mix_start) for ax in bplan.get("aux", [])])
-            if s.key_mode == "slide":
+            mode = "glide_back" if (s.key_mode == "shift" and s.settle_native) else s.key_mode
+            if mode == "slide":
                 tgt = self._best_shift(a["camelot"], B["camelot"])
                 if tgt != round(a_semis):
                     g0 = max(float(A["tmap"].nat_to_mix(A["in_end"])), T0 - 16 * mixbar)
@@ -701,13 +776,20 @@ class Planner:
                     bplan["pitch_pts"] = [(b_start_mix - 1.0, float(sh))]
                     newk = shift_camelot(B["camelot"], sh)
                     key_note = f"B {sh:+d} st ({B['camelot']}→{newk})"
-                    if s.key_mode == "glide_back":
+                    if mode == "glide_back":
                         ge = max(a_mix_end, Tm, T1)
                         bplan["pitch_pts"] += [(ge, float(sh)), (ge + 16 * mixbar, 0.0)]
                         key_note += ", glides back"
             for ax in bplan.get("aux", []):
                 ax["pitch_pts"] = bplan["pitch_pts"]
         bplan["in_end"] = float(bplan["tmap"].mix_to_nat(max(a_mix_end, Tm)))
+        if s.settle_native and s.tempo_mode != "fixed" and abs(sB - 1) > 1e-4:
+            # B only needs A's tempo while they overlap: glide back to its own tempo after
+            r0 = bplan["in_end"]
+            r1 = r0 + s.settle_bars * 4 * B["period"]
+            bplan["settle"] = (r0, r1)
+            bplan["speed_pts"] = [(b_from, sB), (r0, sB), (r1, 1.0)]
+            bplan["tmap"] = bplan["tmap"].with_points(bplan["speed_pts"])
 
         desc = STYLES[style] + (f" + {FX[fx]}" if fx != "none" else "")
         tr = {"from": a["title"], "to": B["title"], "from_path": a["path"], "to_path": B["path"],
@@ -716,6 +798,7 @@ class Planner:
               "mix_anchor": Tm, "mix_start": min(T0, Tm - geo.get("fx_bars", 0) * mixbar),
               "mix_end": max(T1, a_mix_end, Tm), "a_bar": a_anchor, "b_bar": b_anchor,
               "loop": loop, "key_note": key_note, "user_placed": bool(geo.get("user_placed")),
+              "live_placed": bool(ov.get("live")), "entry_level": round(g, 2),
               "b_anchor_label": next((sec["label"] for sec in B["sections"] if sec["start_bar"] == b_anchor), "bar"),
               "allowed_styles": allowed, "allowed_fx": STYLE_FX[style]}
         return tr, bplan, evs

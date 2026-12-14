@@ -143,30 +143,58 @@ class ChunkStream:
         self.cache = AudioCache()
         self.fx_cache = {}
         self.tail = None                # previous chunk's crossfade tail
+        self.recent = collections.deque(maxlen=8)   # (mix start, float audio) for the visualizer
         self.lim = dsp.Limiter()
         self.done = False
         self.error = None
+        self.busy_until = start         # end of the chunk being rendered right now
+        self.first = True
         engine = plan.get("stems", "off")
         self.engine = "dsp" if engine == "demucs" else engine   # AI is too slow for live; export uses it
+        self._spawn()
+
+    def _spawn(self):
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
 
+    def frontier(self):
+        """First mix time not yet rendered (or being rendered)."""
+        with self.lock:
+            return max(self.pos, self.busy_until)
+
+    def swap_plan(self, plan, F):
+        """Switch to `plan` without dropping buffered audio. Only allowed if
+        nothing at or after mix time F has been rendered yet (plan must match
+        the old one before F)."""
+        with self.lock:
+            if max(self.pos, self.busy_until) > F:
+                return False
+            self.plan = plan
+            self.fx_cache = {}
+            restart = self.done or not self.th.is_alive()
+            self.done = False
+        if restart and not self.stop_ev.is_set():
+            self._spawn()
+        return True
+
     def _run(self):
-        dur = self.plan["duration"]
         try:
-            first = True
             while not self.stop_ev.is_set():
-                if self.pos >= dur:
-                    self.done = True
-                    break
                 with self.lock:
+                    plan, fx_cache = self.plan, self.fx_cache
+                    dur = plan["duration"]
+                    if self.pos >= dur:
+                        self.done = True
+                        break
                     q = self.queued_s
+                    if q < self.ahead:
+                        ln = min(1.5 if self.first else self.chunk, dur - self.pos)
+                        self.busy_until = self.pos + ln + XF / SR
                 if q >= self.ahead:
                     time.sleep(0.05)
                     continue
-                ln = min(1.5 if first else self.chunk, dur - self.pos)
-                y = render_window(self.plan, self.pos, self.pos + ln + XF / SR, self.keylock,
-                                  self.cache, self.engine, self.fx_cache)
+                y = render_window(plan, self.pos, self.pos + ln + XF / SR, self.keylock,
+                                  self.cache, self.engine, fx_cache)
                 body, tail = y[:-XF], y[-XF:]
                 if self.tail is not None and len(body) >= XF:
                     w = np.sin(np.linspace(0, np.pi / 2, XF))[:, None].astype(np.float32)
@@ -176,9 +204,11 @@ class ChunkStream:
                 pcm = (body * 32767).astype("<i2").tobytes()
                 with self.lock:
                     self.q.append(pcm)
+                    self.recent.append((self.pos, body))
                     self.queued_s += len(body) / SR
-                self.pos += ln
-                first = False
+                    self.pos += ln
+                    self.busy_until = self.pos + XF / SR     # the crossfade tail is already rendered
+                self.first = False
         except Exception as e:  # surface to the UI
             import traceback
             traceback.print_exc()
@@ -199,6 +229,16 @@ class ChunkStream:
                     self.q[0] = blk[need:]
             self.queued_s -= len(out) / (SR * 4)
         return bytes(out)
+
+    def audio_at(self, t, n=2048):
+        """Mono samples of the mix around mix time t (for the visualizer)."""
+        with self.lock:
+            blocks = list(self.recent)
+        for t0, y in blocks:
+            i = int((t - t0) * SR)
+            if 0 <= i and i + n <= len(y):
+                return y[i:i + n].mean(axis=1)
+        return None
 
     def buffered(self):
         with self.lock:
@@ -300,6 +340,20 @@ class LivePlayer:
             self.start_t = t
             if self.on_position:
                 self.on_position(t)
+
+    def splice_plan(self, plan, F):
+        """Hot-swap to a plan that matches the current one before mix time F.
+        Keeps the buffered audio, so there's no gap. False if F was already rendered."""
+        if not self.stream or not self.stream.swap_plan(plan, F):
+            return False
+        self.plan = plan
+        return True
+
+    def frontier(self):
+        return self.stream.frontier() if self.stream else None
+
+    def audio_at(self, t, n=2048):
+        return self.stream.audio_at(t, n) if self.stream else None
 
     def position(self):
         if self.sink is None:
