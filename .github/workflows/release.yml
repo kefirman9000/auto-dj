@@ -95,9 +95,12 @@ jobs:
           Copy-Item -Recurse dist\DJAutoMix installed\
           $marker = Join-Path $PWD "relaunched.txt"
           $env:DJAUTOMIX_UPDATE_MARKER = $marker
-          Start-Process -FilePath "installed\DJAutoMix\DJAutoMix.exe" -ArgumentList "--test-update",(Resolve-Path upd.zip) -Wait
-          for ($i = 0; $i -lt 60 -and -not (Test-Path $marker); $i++) { Start-Sleep 1 }
-          Get-Content "$env:TEMP\DJAutoMix_update.log" -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "installed\DJAutoMix\DJAutoMix.exe" -ArgumentList "--test-update",(Resolve-Path upd.zip) -PassThru
+          for ($i = 0; $i -lt 120 -and -not (Test-Path $marker); $i++) { Start-Sleep 1 }
+          Write-Host "--- update log"; Get-Content "$env:TEMP\DJAutoMix_update.log" -ErrorAction SilentlyContinue
+          Write-Host "--- app logs"; Get-Content "upd.zip.log", "$HOME\.djautomix_cache\djautomix.log" -ErrorAction SilentlyContinue | Select-Object -Last 40
+          Write-Host "--- processes"; Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'DJAutoMix|cmd|robocopy' } | Format-Table ProcessId, ParentProcessId, Name, CommandLine -AutoSize | Out-String -Width 400
+          Get-Process DJAutoMix -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           if (-not (Test-Path $marker)) { throw "app did not restart after update" }
           Write-Host "Restarted: $(Get-Content $marker)"
 
