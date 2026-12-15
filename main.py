@@ -31,6 +31,36 @@ def selftest(folder, out):
     print("SELFTEST OK", os.path.getsize(out), flush=True)
 
 
+def remix_selftest(folder, out):
+    """Headless check of the Remix tab's engine: Studio Lab parts locked to a song (layer), the song rebuilt
+    (genre) and two songs mashed up. Used by CI on the built app."""
+    import glob
+    import numpy as np
+    import soundfile as sf
+    from djautomix import studiolab
+    from djautomix.remix import RemixEngine, RemixSettings
+    assert studiolab.available(), studiolab.error()
+    print("Studio Lab", studiolab.version(), "-", len(studiolab.styles()), "genres", flush=True)
+    files = sorted(glob.glob(os.path.join(folder, "*.wav")))
+    files = [f for f in files if not os.path.basename(f).startswith(("out", "remix"))]
+    eng = RemixEngine(progress=lambda f, m: print(f"  {f:4.2f} {m}", flush=True))
+    base = os.path.splitext(out)[0]
+    runs = [("layer", RemixSettings(mode="layer", style="house", add=["drums", "bass"]), files[0], None),
+            ("genre", RemixSettings(mode="genre", style="house", add=["drums", "bass"], keep=["music"]), files[0], None),
+            ("mashup", RemixSettings(mode="mashup", style="house", add=[], a_keep=["music"],
+                                     b_keep=["drums", "bass"]), files[0], files[1])]
+    for name, s, a, b in runs:
+        path = out if name == "layer" else f"{base}_{name}.wav"
+        r = eng.render(s, a, b, path)
+        x, _ = sf.read(path)
+        rms = float(np.sqrt(np.mean(x ** 2)))
+        print(name, "->", r["notes"], f"{r['duration']:.1f}s rms {rms:.3f}", flush=True)
+        assert r["duration"] > 10 and rms > 0.01, f"{name}: empty remix"
+        if s.add:
+            assert any(n.startswith("new:") for n in r["notes"]), f"{name}: no new parts"
+    print("REMIX SELFTEST OK", flush=True)
+
+
 def _fix_streams(log_path=None):
     """Windowed (no-console) builds have sys.stdout/stderr = None, which breaks
     libraries that print (e.g. PyTorch's model download). Send output to a log."""
@@ -64,6 +94,16 @@ if __name__ == "__main__":
         _fix_streams(sys.argv[3] + ".log")
         try:
             selftest(sys.argv[2], sys.argv[3])
+        except Exception:
+            import traceback
+            with open(sys.argv[3] + ".error.txt", "w") as f:
+                traceback.print_exc(file=f)
+            sys.exit(1)
+        sys.exit(0)
+    if len(sys.argv) >= 4 and sys.argv[1] == "--remix-selftest":
+        _fix_streams(sys.argv[3] + ".log")
+        try:
+            remix_selftest(sys.argv[2], sys.argv[3])
         except Exception:
             import traceback
             with open(sys.argv[3] + ".error.txt", "w") as f:

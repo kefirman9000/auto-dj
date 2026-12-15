@@ -57,6 +57,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Studio Lab's generator (sgcore) is compiled into the app for the Remix tab
+      - uses: actions/checkout@v4
+        with:
+          repository: kefirman9000/studio-lab
+          path: studiolab
+          lfs: false
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -86,6 +93,14 @@ jobs:
           if (Test-Path st\out.wav.log) { Get-Content st\out.wav.log }
           if (Test-Path st\out.wav.error.txt) { Get-Content st\out.wav.error.txt }
           if ($p.ExitCode -ne 0 -or -not (Test-Path st\out.wav)) { throw "selftest failed ($($p.ExitCode))" }
+
+      - name: Remix selftest (Studio Lab parts + layer / genre / mashup)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\DJAutoMix\DJAutoMix.exe" -ArgumentList "--remix-selftest","st","st\remix.wav" -Wait -PassThru
+          if (Test-Path st\remix.wav.log) { Get-Content st\remix.wav.log }
+          if (Test-Path st\remix.wav.error.txt) { Get-Content st\remix.wav.error.txt }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path st\remix.wav)) { throw "remix selftest failed ($($p.ExitCode))" }
 
       - name: Update + restart test
         shell: pwsh

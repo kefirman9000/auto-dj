@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QPushButton, QLabel, QComboBox, QCheckBox, QDoubleSpinBox, QSpinBox, QGroupBox, QFormLayout,
     QSlider, QProgressBar, QFileDialog, QMessageBox, QSplitter, QScrollArea, QHeaderView,
-    QAbstractItemView, QGridLayout, QSizePolicy, QToolButton, QMenu, QDialog,
+    QAbstractItemView, QGridLayout, QSizePolicy, QToolButton, QMenu, QDialog, QTabWidget,
 )
 
 from . import __version__, APP_NAME
@@ -39,6 +39,8 @@ QWidget { background: #15171c; color: #e6e6e6; font-size: 12px; }
 QGroupBox { border: 1px solid #2c313a; border-radius: 6px; margin-top: 14px; padding-top: 6px; }
 QGroupBox::title { subcontrol-origin: margin; left: 8px; color: #9aa4b2; }
 QTableWidget { background: #1b1e24; gridline-color: #2a2e36; selection-background-color: #2d4a7a; }
+QTabBar::tab { background: #1b1e24; color: #9aa4b2; padding: 7px 18px; border: 1px solid #2c313a; border-bottom: none; }
+QTabBar::tab:selected { background: #262b33; color: #e6e6e6; }
 QHeaderView::section { background: #20242b; color: #9aa4b2; border: none; padding: 4px; }
 QPushButton { background: #262b33; border: 1px solid #343a44; border-radius: 5px; padding: 6px 12px; }
 QPushButton:hover { background: #2f3540; }
@@ -626,7 +628,19 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ UI
     def _build_ui(self):
         root = QWidget()
-        self.setCentralWidget(root)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.setCentralWidget(self.tabs)
+        self.tabs.addTab(root, "🎧 Mix")
+        try:
+            from .remix_gui import RemixPanel
+            self.remix = RemixPanel(self)
+        except Exception as e:
+            traceback.print_exc()
+            self.remix = QLabel(f"Remix maker unavailable: {e}")
+            self.remix.setAlignment(Qt.AlignCenter)
+        self.tabs.addTab(self.remix, "🎛 Remix")
+        self.tabs.currentChanged.connect(self._tab_changed)
         lay = QVBoxLayout(root)
 
         # toolbar row
@@ -978,6 +992,9 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, e):
         paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if self.tabs.currentWidget() is self.remix and hasattr(self.remix, "handle_drop"):
+            self.remix.handle_drop(paths)
+            return
         self.add_paths(paths)
 
     def add_dialog(self):
@@ -1724,7 +1741,17 @@ class MainWindow(QMainWindow):
         QApplication.processEvents()
         os._exit(0)
 
+    def _tab_changed(self, _i):
+        # one thing plays at a time
+        if self.player and self.player.playing:
+            self.player.pause()
+        rp = getattr(self.remix, "player", None)
+        if rp and rp.playing:
+            rp.pause()
+
     def closeEvent(self, e):
+        if hasattr(self.remix, "shutdown"):
+            self.remix.shutdown()
         if self.player:
             self.player.stop()
         if self.analyzer:

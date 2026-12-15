@@ -85,22 +85,37 @@ Separation only runs around transitions.
 
 Supported input: MP3, WAV, FLAC, OGG, AIFF, OPUS. M4A/AAC work if `ffmpeg` is installed and on PATH.
 
+## 🎛 Remix tab (with Studio Lab)
+
+The **Remix** tab combines Auto DJ's analysis with [Studio Lab](https://github.com/kefirman9000/studio-lab)'s generator (built into the app). Drop a song and the app reads its tempo, beat grid, sections, key and **chord progression** (e.g. `i-III-VI-VII` = `Ebm-F#-B-C#`). Studio Lab then writes new parts in any of its 431 genres **in that key, over those chords and at that tempo**. The new parts are cut bar by bar onto the song's own sections, so they drop when the song drops, thin out in the breakdown and build in the build. Their kick is locked to where the song's kick really lands (groove lock).
+
+| Mode | What happens |
+|---|---|
+| **Layer new parts** | The whole original plus new drums / bass / chords / pads / arps / lead / FX. Optionally the new bass takes over the low end. |
+| **Genre remix** | The song is split into stems. The stems you keep (vocals with AI stems, or the music stem) get a new backing in another genre. *Auto* tempo moves to the genre's tempo when that's within 25% (1901 at 144 → DnB at 170), otherwise keeps the song's tempo and writes double- or half-time parts (an 87 BPM song under 174 BPM DnB). |
+| **Mashup** | Song A's vocals / music over song B's drums / bass / music. A is tempo-matched (half / double time when closer) and moved to B's key (relative major/minor counts). A's first drop lands on B's first drop, adjustable in whole bars. Optional generated glue parts on B's chords. |
+
+- **Idea # / 🎲:** different patterns and sounds, same key and chords. Each idea is cached, so re-rendering with other levels or keeps is quick.
+- **Chords:** the detected progression is shown. Type your own (`i-VI-III-VII` or `1-6-3-7`, one chord per bar, looping) to override it.
+- **⚡ Preview** renders 40 s around the first drop; **💾 Render remix** saves WAV / FLAC / MP3. Tick *Also save every layer* for a folder of stems (original or kept stems, each new part, reverb returns) to finish in a DAW.
+- From source, Studio Lab is found next to this repo (`../studio-lab`) or at `DJAUTOMIX_STUDIOLAB`.
+
 ## Run from source
 
 ```
 pip install -r requirements.txt
 python main.py
 ```
-(or double-click `run_from_source.bat`). Requires Python 3.10+.
+(or double-click `run_from_source.bat`). Requires Python 3.10+. For the Remix tab, clone [studio-lab](https://github.com/kefirman9000/studio-lab) next to this folder.
 
 ## Making a release
 
-Bump `__version__` in `djautomix/__init__.py` (e.g. `1.0.1`), commit and push to `main`. GitHub Actions builds the Windows app, smoke-tests it, and publishes release `v1.0.1` with `DJAutoMix-v1.0.1-windows.zip`. Every installed copy then offers the update through **Check for Updates**. Publishing a release or pushing a `v*` tag by hand also works.
+Bump `__version__` in `djautomix/__init__.py` (e.g. `1.0.1`), commit and push to `main`. GitHub Actions checks out the latest Studio Lab into `studiolab/`, builds the Windows app with it, smoke-tests mixing and all three remix modes, and publishes release `v1.0.1` with `DJAutoMix-v1.0.1-windows.zip`. Every installed copy then offers the update through **Check for Updates**. Publishing a release or pushing a `v*` tag by hand also works.
 
 ## Project layout
 
 ```
-main.py                 entry point (also: --selftest <folder> <out.wav>)
+main.py                 entry point (also: --selftest / --remix-selftest <folder> <out.wav>)
 djautomix/analysis.py   tempo, beat grid, downbeats, key, sections
 djautomix/planner.py    ordering, tempo/slide, mix styles, FX placement
 djautomix/dsp.py        time-maps, WSOLA keylock stretch, filters, FX generators
@@ -108,6 +123,10 @@ djautomix/renderer.py   renders the plan, mastering, MP3/WAV/FLAC + tracklist/CU
 djautomix/gui.py        PySide6 interface
 djautomix/stems.py      stem separation (built-in DSP / Demucs AI)
 djautomix/editor.py     section, beat-grid and drop editor
+djautomix/remix.py      remix engine: layer / genre / mashup, section-aware arranging, groove lock
+djautomix/remix_gui.py  the Remix tab
+djautomix/chords.py     per-bar chords + looping progression (and key check) of a song
+djautomix/studiolab.py  bridge to Studio Lab's generator (sgcore): genres, locked-key/tempo/chord parts as stems
 djautomix/live.py       live (streaming) mix playback
 djautomix/splice.py     adding songs to a playing mix (seamless plan hot-swap)
 djautomix/visualizer.py live spectrum / beat visualizer

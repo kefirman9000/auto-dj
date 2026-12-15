@@ -24,16 +24,31 @@ for _m in sorted(getattr(_sys, "stdlib_module_names", ())):
         pass
     hiddenimports.append(_m)
 
+# Studio Lab's generator (sgcore), checked out into ./studiolab by the release workflow.
+# Compiled in like our own code, so every scipy module it uses is bundled too.
+_SL = os.path.join("studiolab", "sgcore")
+if os.path.isdir(_SL):
+    _sys.path.insert(0, "studiolab")
+    hiddenimports += [m for m in _cs("sgcore") if m not in ("sgcore.app", "sgcore.appwindow", "sgcore.cli")]
+    datas += collect_data_files("sgcore")
+    if os.path.exists(os.path.join("studiolab", "VERSION")):
+        datas.append((os.path.join("studiolab", "VERSION"), "studiolab"))
+    print("Bundling Studio Lab", open(os.path.join("studiolab", "VERSION")).read().strip()
+          if os.path.exists(os.path.join("studiolab", "VERSION")) else "")
+else:
+    print("WARNING: ./studiolab not found - building without the remix generator")
+
+hiddenimports += ["djautomix.remix", "djautomix.remix_gui", "djautomix.studiolab", "djautomix.chords"]
 hiddenimports += ["sklearn.utils._typedefs", "sklearn.neighbors._partition_nodes",
                   "scipy.special._cdflib", "djautomix.analysis", "djautomix.editor", "djautomix.stems"]
 
 a = Analysis(
     ["main.py"],
-    pathex=["."],
+    pathex=[".", "studiolab"],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
-    excludes=["tkinter", "matplotlib", "IPython", "pytest", "PyQt5", "PyQt6", "pandas", "PIL", "cryptography", "pyarrow", "imageio_ffmpeg", "notebook", "jupyter_client", "test", "idlelib", "turtledemo"],
+    excludes=["webview", "tkinter", "matplotlib", "IPython", "pytest", "PyQt5", "PyQt6", "pandas", "PIL", "cryptography", "pyarrow", "imageio_ffmpeg", "notebook", "jupyter_client", "test", "idlelib", "turtledemo"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

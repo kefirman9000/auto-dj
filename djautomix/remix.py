@@ -1,0 +1,495 @@
+"""Remix maker: Auto DJ's analysis + stems, Studio Lab's generator.
+
+Modes
+  layer   the original song, plus new parts written by Studio Lab in the song's
+          key, tempo and chord progression, arranged on the song's own sections
+  genre   the original is split into stems; the stems you keep (vocals, music...)
+          get a new backing in another genre, at the song's tempo or the genre's
+  mashup  song A's stems (vocals / music) over song B's (drums, bass...), A tempo-
+          and key-matched to B, plus optional generated glue parts
+
+Everything lands on one output beat grid: bar b starts at out_t(b).
+"""
+import math
+import os
+from dataclasses import dataclass, field
+
+import numpy as np
+import soundfile as sf
+
+from . import chords, stems as stemsmod, studiolab
+from .analysis import analyze_cached
+from .dsp import SR, Limiter, split_bands
+from .renderer import _to_mp3, load_stereo
+
+MODES = ("layer", "genre", "mashup")
+MODE_LABELS = {"layer": "Layer new parts on the song", "genre": "Genre remix (rebuild the backing)",
+               "mashup": "Mashup (song A over song B)"}
+
+ROLE_OF_LABEL = {"Intro": "intro", "Build": "build", "Drop": "drop", "Chorus": "drop",
+                 "Breakdown": "break", "Verse": "verse", "Outro": "outro"}
+ROLE_FALLBACK = {"drop": ("drop", "verse", "build", "break"),
+                 "verse": ("verse", "break", "drop", "intro"),
+                 "break": ("break", "intro", "verse", "build"),
+                 "build": ("build", "break", "verse", "drop"),
+                 "intro": ("intro", "break", "verse", "build"),
+                 "outro": ("outro", "intro", "break", "verse")}
+
+
+@dataclass
+class RemixSettings:
+    mode: str = "layer"
+    style: str = "liquid_dnb"
+    seed: int = 1
+    add: list = field(default_factory=lambda: ["drums", "bass"])   # generated groups
+    keep: list = field(default_factory=lambda: ["vocals", "music"])  # original stems kept (genre mode)
+    stems_engine: str = "dsp"            # dsp | demucs
+    tempo: object = "auto"              # auto | song | genre | <bpm>
+    gen_db: float = 0.0                  # generated parts level trim
+    orig_db: float = 0.0                 # original (or song A) level trim
+    replace_low: bool = True             # layer mode: the new bass takes over the original's low end
+    progression: str = ""               # override, e.g. "i-VI-III-VII" or "1-6-3-7"; "" = detected
+    # mashup
+    a_keep: list = field(default_factory=lambda: ["vocals"])
+    b_keep: list = field(default_factory=lambda: ["drums", "bass", "music"])
+    offset_bars: int = 0
+    key_match: bool = True
+    export_stems: bool = False           # also write every layer of the remix (for a DAW)
+
+
+class Cancelled(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ helpers
+def loud_db(x, win=0.4):
+    """Level of the loud part of x (dB RMS of the loudest 30% of 400 ms windows)."""
+    m = x.mean(axis=1) if x.ndim == 2 else x
+    n = int(win * SR)
+    k = len(m) // n
+    if k < 1:
+        return -120.0
+    r = np.sqrt((m[:k * n].reshape(k, n) ** 2).mean(axis=1) + 1e-12)
+    r = np.sort(r)[int(k * 0.7):]
+    return float(20 * np.log10(r.mean() + 1e-12))
+
+
+def stretch(x, speed=1.0, semis=0.0, formants=False, chunk=60.0):
+    """Time-stretch (speed > 1 = faster / shorter) and pitch-shift a (n, 2) signal, sample-accurately: Auto DJ's
+    Rubber Band path re-times its output to pilot markers, so long stretches don't drift off the beat."""
+    if abs(speed - 1) < 1e-4 and abs(semis) < 1e-3:
+        return x
+    from .dsp import TimeMap, render_track_audio
+    dur = len(x) / SR
+    tm = TimeMap(0.0, 0.0, [(0.0, speed), (dur + 1.0, speed)], dur + 1.0)
+    total = dur / speed
+    pts = [(-1.0, float(semis)), (total + 2.0, float(semis))] if abs(semis) > 1e-3 else None
+    out = []
+    t = 0.0
+    while t < total - 1e-6:            # in pieces: bounded memory, same timing
+        e = min(total, t + chunk)
+        out.append(render_track_audio(x, tm, t, e, keylock=True, pitch_pts=pts))
+        t = e
+    return np.ascontiguousarray(np.concatenate(out).astype(np.float32))
+
+
+def onset_offset(x, beat0, period, default=0.0):
+    """Where the kicks of x really land against a beat grid (median, seconds, within +-60 ms)."""
+    import librosa
+    import scipy.signal as sps
+    m = x.mean(axis=1) if x.ndim == 2 else x
+    m = m[: int(240 * SR)]
+    m = librosa.resample(m, orig_sr=SR, target_sr=22050)
+    m = sps.sosfilt(sps.butter(4, 150, fs=22050, output="sos"), m)
+    try:
+        on = librosa.onset.onset_detect(y=m, sr=22050, units="time", hop_length=128)
+    except Exception:
+        return default
+    ph = ((on - beat0) / period) % 1.0
+    ph = np.where(ph > 0.5, ph - 1, ph) * period
+    ph = ph[np.abs(ph) < 0.06]
+    return float(np.median(ph)) if len(ph) >= 16 else default
+
+
+def parse_progression(text, mode):
+    """'i-VI-III-VII' / '1-6-3-7' -> degrees (0-based). One chord per bar."""
+    import re
+    rom = {"i": 0, "ii": 1, "iii": 2, "iv": 3, "v": 4, "vi": 5, "vii": 6}
+    out = []
+    for p in re.split(r"[\s,\-–>|]+", (text or "").strip()):
+        if not p:
+            continue
+        q = p.lower().rstrip("°o+")
+        if q.isdigit() and 1 <= int(q) <= 7:
+            out.append(int(q) - 1)
+        elif q in rom:
+            out.append(rom[q])
+        else:
+            raise ValueError(f'Cannot read chord "{p}" - use 1-7 or roman numerals like i, IV, vi')
+    return out
+
+
+def key_shift(a, b):
+    """Semitones to move song a into song b's key (relative major/minor counts as a match)."""
+    target = b["pc"]
+    if a["mode"] != b["mode"]:
+        target = (b["pc"] + 9) % 12 if a["mode"] == "minor" else (b["pc"] + 3) % 12
+    return ((target - a["pc"] + 6) % 12) - 6
+
+
+def plan_tempo(song_bpm, style, tempo="auto", max_stretch=0.15):
+    """-> (out_bpm, mult): the original plays at out_bpm; Studio Lab writes at out_bpm * mult
+    (mult 2 = double time, e.g. a 87 BPM song under 174 BPM drum & bass)."""
+    lo, hi = studiolab.style_bpm(style)
+    if isinstance(tempo, (int, float)) and tempo > 0:
+        out = float(tempo)
+        return out, _best_mult(out, lo, hi)
+    best = None
+    for m in (1.0, 2.0, 0.5):
+        out = min(max(song_bpm, lo / m), hi / m)
+        cost = abs(math.log(out / song_bpm)) + (0 if m == 1 else 0.01)
+        if best is None or cost < best[0]:
+            best = (cost, out, m)
+    _, out, m = best
+    if tempo == "song" or (tempo == "auto" and abs(out / song_bpm - 1) > max_stretch):
+        # keep the song's tempo; Studio Lab plays as close to its genre as the grid allows
+        return float(song_bpm), _best_mult(song_bpm, lo, hi)
+    return float(out), m
+
+
+def _best_mult(bpm, lo, hi):
+    """Double / half time for the new parts only when that is clearly nearer the genre (and stays 60-200 BPM)."""
+    mid = (lo + hi) / 2
+    ks = [k for k in (1.0, 2.0, 0.5) if 60 <= bpm * k <= 200] or [1.0]
+    return min(ks, key=lambda k: abs(math.log(bpm * k / mid)) + (0 if k == 1 else 0.12))
+
+
+def phrases(track):
+    """The song as (start_bar, bars, role) phrases: its sections, long ones split into 8-bar phrases whose
+    role follows their energy (rock / pop songs often come back as one long 'Drop')."""
+    e = np.asarray(track.get("bar_energy") or [], float)
+    q_lo, q_mid, q_hi = (np.quantile(e, [0.15, 0.35, 0.7]) if len(e) else (0, 0, 1))
+    out = []
+    for s in track["sections"]:
+        a, b = int(s["start_bar"]), int(s["end_bar"])
+        base = ROLE_OF_LABEL.get(s["label"], "verse")
+        if b - a <= 24 or base in ("intro", "outro", "build"):
+            out.append((a, b - a, base))
+            continue
+        for p in range(a, b, 8):
+            n = min(8, b - p)
+            pe = float(e[p:p + n].mean()) if len(e) > p else 0.5
+            role = base
+            if base == "drop" and pe < q_lo:
+                role = "break"
+            elif base == "drop" and pe < q_mid:
+                role = "verse"
+            elif base in ("verse", "break") and pe > q_hi:
+                role = "drop"
+            if out and out[-1][2] == role and out[-1][0] + out[-1][1] == p and out[-1][1] < 32:
+                out[-1] = (out[-1][0], out[-1][1] + n, role)
+            else:
+                out.append((p, n, role))
+    return out
+
+
+def gen_role(name):
+    n = name.lower()
+    for pre, r in (("drop", "drop"), ("chorus", "drop"), ("climax", "drop"), ("hook", "drop"), ("peak", "drop"),
+                   ("build", "build"), ("pre", "build"), ("rise", "build"), ("break", "break"), ("calm", "break"),
+                   ("bridge", "break"), ("verse", "verse"), ("intro", "intro"), ("outro", "outro"),
+                   ("ending", "outro"), ("end", "outro")):
+        if n.startswith(pre):
+            return r
+    return "verse"
+
+
+class Arranger:
+    """Cuts Studio Lab's stems bar by bar onto the output grid, section by section, keeping the chord loop in
+    phase with the song's."""
+
+    def __init__(self, gen, gen_bar_sec, mult, prog_bars):
+        self.gen = gen
+        self.gbs = gen_bar_sec             # one generated bar, seconds (after stretching)
+        self.mult = mult
+        self.lp = max(1, int(prog_bars))
+        self.secs = [dict(s, role=gen_role(s["name"])) for s in gen["sections"] if s["bars"] > 0]
+        self.turn = {}
+
+    def pick(self, role):
+        for r in ROLE_FALLBACK.get(role, (role,)):
+            c = [s for s in self.secs if s["role"] == r]
+            if c:
+                k = self.turn.get(r, 0)
+                self.turn[r] = k + 1
+                return c[k % len(c)]
+        return max(self.secs, key=lambda s: s["bars"])
+
+    def build(self, phr, out_t, n_out, phase_bar, groups):
+        out = {g: np.zeros((n_out, 2), np.float32) for g in groups if g in self.gen["stems"]}
+        fade = int(0.004 * SR)
+        ramp_in = np.linspace(0, 1, fade, dtype=np.float32)[:, None]
+        for (b0, nb, role) in phr:
+            S = self.pick(role)
+            need = int(round(nb * self.mult))
+            if need <= 0:
+                continue
+            target = int(round((b0 - phase_bar) * self.mult))
+            g = S["bar"] + ((target - S["bar"]) % self.lp)
+            span = S["bar"] + S["bars"]
+            if g >= span:
+                g = S["bar"]
+            jump = (S["bars"] // self.lp) * self.lp if S["bars"] >= self.lp else S["bars"]
+            dest = out_t(b0)
+            cur, left = g, need
+            while left > 0:
+                run = min(left, span - cur)
+                if run <= 0:
+                    cur -= jump
+                    continue
+                s0, s1 = int(round(cur * self.gbs * SR)), int(round((cur + run) * self.gbs * SR))
+                d0 = int(round(dest * SR))
+                for gname, buf in out.items():
+                    src = self.gen["stems"][gname]
+                    a, b = max(0, s0), min(len(src), s1)
+                    if b <= a:
+                        continue
+                    chunk = src[a:b].copy()
+                    if len(chunk) > 2 * fade:
+                        chunk[:fade] *= ramp_in
+                        chunk[-fade:] *= ramp_in[::-1]
+                    da = d0 + (a - s0)
+                    if da < 0:
+                        chunk = chunk[-da:]
+                        da = 0
+                    db = min(n_out, da + len(chunk))
+                    if db > da:
+                        buf[da:db] += chunk[:db - da]
+                dest += run * self.gbs
+                left -= run
+                cur = cur + run - jump if left > 0 else cur + run
+        return out
+
+
+# ------------------------------------------------------------------ engine
+class RemixEngine:
+    def __init__(self, log=print, progress=None, cancel=None):
+        self.log = log
+        self._progress = progress
+        self._cancel = cancel
+
+    def prog(self, f, msg):
+        if self._progress:
+            self._progress(f, msg)
+        if self._cancel and self._cancel():
+            raise Cancelled()
+
+    def analyze(self, path):
+        return analyze_cached(path)
+
+    def harmony(self, track, s):
+        if s.progression.strip():
+            p = parse_progression(s.progression, track["mode"])
+            det = track.get("_chords") or {}
+            pc, mode = det.get("pc", track["pc"]), det.get("mode", track["mode"])
+            return {"prog": p, "phase": int(track.get("first_drop_bar") or 0) % max(1, len(p)),
+                    "pc": pc, "mode": mode, "agreement": 1.0,
+                    "roman": "-".join(chords.roman(pc, mode, d) for d in p)}
+        if "_chords" not in track:
+            track["_chords"] = chords.detect(track)
+        return track["_chords"]
+
+    def _gen(self, track, s, out_bpm, mult, f0=0.2, f1=0.7):
+        """Studio Lab parts for `track`'s key and harmony, stretched to the output tempo."""
+        if not s.add:
+            return None
+        h = self.harmony(track, s)
+        prog = list(h["prog"])
+        if mult == 2:
+            prog = [d for d in prog for _ in (0, 1)]
+        elif mult == 0.5 and len(prog) > 1:
+            prog = prog[::2]
+        gen_bpm = int(round(out_bpm * mult))
+        self.prog(f0, f"Writing {', '.join(s.add)} with Studio Lab ({s.style}, {gen_bpm} BPM, {h.get('key', track['key'])}, {h['roman']})")
+        gen = studiolab.generate_parts(
+            s.style, gen_bpm, h.get("pc", track["pc"]), h.get("mode", track["mode"]), prog, s.seed, tuple(s.add),
+            log=self.log, progress=lambda p: self.prog(f0 + (f1 - f0) * 0.9 * p, "Rendering new parts..."),
+            cancel=self._cancel)
+        speed = (out_bpm * mult) / gen["bpm"]
+        if abs(speed - 1) > 1e-4:
+            self.prog(f1 - 0.03, "Locking new parts to the song's tempo")
+            gen["stems"] = {g: stretch(x, speed) for g, x in gen["stems"].items()}
+        gen["bar_sec"] = 240.0 / (out_bpm * mult)
+        gen["harmony"] = h
+        return gen
+
+    def _separate(self, x, engine, want, path=None):
+        if not set(want) - {"full"}:
+            return {"full": x}
+        import hashlib
+        names = stemsmod.engine_stems(engine if engine == "demucs" and stemsmod.demucs_available() else "dsp")
+        cdir = None
+        if path:
+            st_ = os.stat(path)
+            h = hashlib.sha1(f"{os.path.abspath(path)}|{st_.st_size}|{st_.st_mtime}|{names}".encode()).hexdigest()[:16]
+            cdir = os.path.join(os.path.expanduser("~"), ".djautomix_cache", "remix_stems", h)
+            if all(os.path.exists(os.path.join(cdir, n + ".flac")) for n in names):
+                self.prog(0.62, "Stems from cache")
+                return {n: sf.read(os.path.join(cdir, n + ".flac"), dtype="float32", always_2d=True)[0]
+                        for n in names}
+        self.prog(0.62, "Splitting the song into stems" + (" (AI)" if "vocals" in names else ""))
+        st = stemsmod.separate(x, engine)
+        if "vocals" not in st and "vocals" in want:
+            self.log("Vocals need the AI stems add-on; using the 'music' stem (vocals + synths) instead")
+        if cdir:
+            try:
+                os.makedirs(cdir, exist_ok=True)
+                for n, v in st.items():
+                    sf.write(os.path.join(cdir, n + ".flac"), np.clip(v, -1, 1), SR, subtype="PCM_24")
+            except Exception as e:
+                self.log(f"stem cache not written: {e}")
+        return st
+
+    def render(self, s, song, song_b=None, out_path=None, window=None):
+        """song (and song_b for mashup): file paths. window: (start_sec, len_sec) of the output for a quick preview.
+        Returns dict(path, duration, bpm, key, progression, notes)."""
+        if s.mode == "mashup" and not song_b:
+            raise ValueError("A mashup needs two songs (A on top, B underneath)")
+        self.prog(0.0, "Analyzing")
+        A = self.analyze(song)
+        B = self.analyze(song_b) if s.mode == "mashup" else None
+        base = B if B else A
+        notes = []
+        if s.mode == "layer" or s.mode == "mashup":
+            out_bpm, mult = plan_tempo(base["bpm"], s.style, s.tempo if s.mode == "mashup" else "song")
+        else:
+            out_bpm, mult = plan_tempo(base["bpm"], s.style, s.tempo, max_stretch=0.25)
+        sp_base = out_bpm / base["bpm"]
+        bar_sec = 240.0 / out_bpm
+        bar0 = base["bar_times"][0] / sp_base
+        out_t = lambda b: bar0 + b * bar_sec
+        n_bars = base["nbars"]
+        n_out = int((out_t(n_bars) + 2.0) * SR)
+        if abs(sp_base - 1) > 1e-3:
+            notes.append(f"tempo {base['bpm']:.1f} -> {out_bpm:.1f} BPM")
+
+        # new parts first, while little else is in memory
+        gen = self._gen(base, s, out_bpm, mult, 0.05, 0.6)
+        layers = {}           # name -> (n_out, 2)
+        orig_ref = None       # loudness reference
+
+        def place(x, shift_s):
+            buf = np.zeros((n_out, 2), np.float32)
+            d = int(round(shift_s * SR))
+            a = max(0, -d)
+            b = min(len(x), n_out - d)
+            if b > a:
+                buf[a + d:b + d] = x[a:b]
+            return buf
+
+        # ---------------- the base song (A for layer / genre, B for mashup)
+        self.prog(0.6, "Loading audio")
+        xb = load_stereo(base["path"])
+        orig_ref = loud_db(xb)
+        if s.mode == "layer":
+            layers["original"] = place(stretch(xb, sp_base), 0.0) * 10 ** (s.orig_db / 20)
+        else:
+            want = s.b_keep if s.mode == "mashup" else s.keep
+            st = self._separate(xb, s.stems_engine, want, base["path"])
+            kept = [k for k in want if k in st]
+            if "vocals" in want and "vocals" not in st and s.mode == "genre":
+                kept = sorted(set(kept) | {"music"})
+            if not kept and want:
+                kept = ["full"]
+                st = {"full": xb}
+            self.prog(0.72, "Stretching kept stems" if abs(sp_base - 1) > 1e-3 else "Preparing stems")
+            for k in kept:
+                gain = 10 ** (((s.orig_db + 2.0) if s.mode == "genre" else 0.0) / 20)   # the kept parts lead
+                layers[("orig_" if s.mode == "genre" else "B_") + k] = place(stretch(st[k], sp_base), 0.0) * gain
+            notes.append(("kept " if s.mode == "genre" else "B: ") + ", ".join(kept))
+
+        # ---------------- song A on top (mashup)
+        if s.mode == "mashup":
+            ma = min((0.5, 1.0, 2.0), key=lambda m: abs(math.log(out_bpm / (A["bpm"] * m))))
+            sp_a = out_bpm / (A["bpm"] * ma)
+            semis = key_shift(A, B) if s.key_match else 0
+            xa = load_stereo(A["path"])
+            st = self._separate(xa, s.stems_engine, s.a_keep, A["path"])
+            kept = [k for k in s.a_keep if k in st] or ["music"]
+            a_anchor = int(A.get("first_drop_bar") or 0)
+            b_anchor = int(B.get("first_drop_bar") or 0) + int(s.offset_bars)
+            a_anchor_t = A["bar_times"][min(a_anchor, len(A["bar_times"]) - 1)] / sp_a
+            shift = out_t(b_anchor) - a_anchor_t
+            a_gain = 10 ** ((orig_ref - loud_db(xa) + s.orig_db) / 20)
+            self.prog(0.78, f"Matching song A: x{sp_a:.3f} speed, {semis:+d} semitones")
+            for k in kept:
+                layers["A_" + k] = place(stretch(st[k], sp_a, semis, formants=(k == "vocals")), shift) * a_gain
+            notes.append(f"A: {', '.join(kept)} at {sp_a * 100:.1f}% speed, {semis:+d} st"
+                         + (f", {'double' if ma == 2 else 'half'}-time" if ma != 1 else ""))
+
+        # ---------------- generated parts
+        if gen is not None:
+            h = gen["harmony"]
+            ar = Arranger(gen, gen["bar_sec"], mult, gen["prog_bars"])
+            groups = list(s.add) + (["space"] if set(s.add) & {"chords", "pad", "arp", "lead"} else [])
+            phr = phrases(base)
+            self.prog(0.82, "Arranging new parts on the song's sections")
+            # groove lock: the new parts' kicks where the song's kicks really are
+            beat_g = gen["bar_sec"] / 4
+            gen_off = onset_offset(gen["stems"]["drums"], 0.0, beat_g, 0.008) if "drums" in gen["stems"] else 0.008
+            song_off = onset_offset(xb, base["beat0"], base["period"], gen_off * sp_base) / sp_base
+            nudge = float(np.clip(song_off - gen_off, -0.04, 0.04))
+            if abs(nudge) > 0.002:
+                notes.append(f"groove lock {nudge * 1000:+.0f} ms")
+            parts = ar.build(phr, lambda b: out_t(b) + nudge, n_out, h["phase"], groups)
+            tot = sum(parts.values()) if parts else None
+            if tot is not None and np.any(tot):
+                target = orig_ref - (4.0 if s.mode in ("layer", "mashup") else 2.0) + s.gen_db
+                g = 10 ** ((target - loud_db(tot)) / 20)
+                for k, v in parts.items():
+                    layers["new_" + k] = v * g
+            notes.append(f"new: {', '.join(s.add)} ({s.style}, chords {h['roman']})")
+            # the new bass owns the low end
+            if s.mode == "layer" and s.replace_low and "bass" in s.add and "new_bass" in layers:
+                env = np.abs(layers["new_bass"]).mean(axis=1)
+                k = int(0.25 * SR)
+                env = np.convolve(env, np.ones(k) / k, mode="same")
+                act = np.clip(env / (np.quantile(env[env > 0], 0.6) + 1e-9 if np.any(env > 0) else 1), 0, 1)
+                lo, hi = split_bands(layers["original"], 150.0)
+                layers["original"] = hi + lo * (1 - 0.85 * act[:, None]).astype(np.float32)
+
+        # ---------------- mix
+        self.prog(0.9, "Mixing")
+        mix = sum(layers.values())
+        if window == "drop":           # quick preview: 8 bars before the first drop, 40 s
+            fd = int(base.get("first_drop_bar") or 0)
+            window = (max(0.0, out_t(max(0, fd - 8))), 40.0)
+        if window:
+            a = int(window[0] * SR)
+            mix = mix[a:a + int(window[1] * SR)]
+        g = 10 ** ((orig_ref + 0.5 - loud_db(mix)) / 20)
+        out_path = out_path or os.path.splitext(song)[0] + "_remix.wav"
+        if s.export_stems and not window:
+            sd = os.path.splitext(out_path)[0] + "_stems"
+            os.makedirs(sd, exist_ok=True)
+            for k, v in layers.items():
+                sf.write(os.path.join(sd, k + ".wav"), np.clip(v * g, -1, 1), SR, subtype="PCM_24")
+        lim = Limiter(ceiling_db=-1.0)
+        y = np.concatenate([lim.process(mix * g), lim.flush()])[lim.latency:lim.latency + len(mix)]
+        if not window:
+            nz = np.flatnonzero(np.abs(y).max(axis=1) > 1e-4)
+            if len(nz):
+                y = y[:nz[-1] + int(0.5 * SR)]
+        wav = out_path if not out_path.lower().endswith(".mp3") else out_path[:-4] + ".wav"
+        sf.write(wav, y, SR, subtype="PCM_16" if wav.lower().endswith(".wav") else None)
+        if out_path.lower().endswith(".mp3"):
+            _to_mp3(wav, out_path)
+            os.remove(wav)
+        self.prog(1.0, "Done")
+        return {"path": out_path, "duration": len(y) / SR, "bpm": out_bpm,
+                "key": base["key"], "progression": gen["harmony"]["roman"] if gen else "",
+                "notes": notes, "first_drop_sec": out_t(base.get("first_drop_bar") or 0),
+                "window": list(window) if window else None,
+                "sections": [(out_t(x["start_bar"]) - (window[0] if window else 0),
+                              out_t(x["end_bar"]) - (window[0] if window else 0), x["label"])
+                             for x in base["sections"]]}
