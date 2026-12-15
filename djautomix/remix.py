@@ -54,6 +54,7 @@ class RemixSettings:
     b_keep: list = field(default_factory=lambda: ["drums", "bass", "music"])
     offset_bars: int = 0
     key_match: bool = True
+    trim_to_a: bool = True               # mashup: start 16 bars before song A comes in, end 8 bars after it ends
     export_stems: bool = False           # also write every layer of the remix (for a DAW)
 
 
@@ -376,6 +377,7 @@ class RemixEngine:
         # new parts first, while little else is in memory
         gen = self._gen(base, s, out_bpm, mult, 0.05, 0.6)
         layers = {}           # name -> (n_out, 2)
+        trim = None           # (start, end) seconds kept of the output (mashup trimmed to song A)
         orig_ref = None       # loudness reference
 
         def place(x, shift_s):
@@ -422,8 +424,17 @@ class RemixEngine:
             shift = out_t(b_anchor) - a_anchor_t
             a_gain = 10 ** ((orig_ref - loud_db(xa) + s.orig_db) / 20)
             self.prog(0.78, f"Matching song A: x{sp_a:.3f} speed, {semis:+d} semitones")
+            a_len = 0.0
             for k in kept:
-                layers["A_" + k] = place(stretch(st[k], sp_a, semis, formants=(k == "vocals")), shift) * a_gain
+                xs = stretch(st[k], sp_a, semis, formants=(k == "vocals"))
+                a_len = max(a_len, len(xs) / SR)
+                layers["A_" + k] = place(xs, shift) * a_gain
+            if s.trim_to_a:
+                b_in = max(0, int(math.floor((max(0.0, shift) - bar0) / bar_sec)) - 16)
+                b_out = min(n_bars, int(math.ceil((shift + a_len - bar0) / bar_sec)) + 8)
+                if b_out - b_in < n_bars - 2:
+                    trim = (out_t(b_in) if b_in > 0 else 0.0, out_t(b_out))
+                    notes.append(f"trimmed to song A: B bars {b_in}-{b_out}")
             notes.append(f"A: {', '.join(kept)} at {sp_a * 100:.1f}% speed, {semis:+d} st"
                          + (f", {'double' if ma == 2 else 'half'}-time" if ma != 1 else ""))
 
@@ -461,9 +472,20 @@ class RemixEngine:
         # ---------------- mix
         self.prog(0.9, "Mixing")
         mix = sum(layers.values())
+        if trim and not window:
+            a, b = int(trim[0] * SR), int(trim[1] * SR)
+            mix = mix[a:b].copy()
+            fi, fo = int(min(bar_sec, 2.0) * SR), int(min(8 * bar_sec, 15.0) * SR)
+            if a > 0:
+                mix[:fi] *= np.linspace(0, 1, fi, dtype=np.float32)[:, None]
+            if len(mix) > fo and b < n_out:
+                mix[-fo:] *= np.linspace(1, 0, fo, dtype=np.float32)[:, None] ** 2
+            for k in layers:
+                layers[k] = layers[k][a:b]
+        t_off = trim[0] if trim and not window else 0.0
         if window == "drop":           # quick preview: 8 bars before the first drop, 40 s
             fd = int(base.get("first_drop_bar") or 0)
-            window = (max(0.0, out_t(max(0, fd - 8))), 40.0)
+            window = (max(0.0, out_t(max(0, fd - 8)) - t_off), 40.0)
         if window:
             a = int(window[0] * SR)
             mix = mix[a:a + int(window[1] * SR)]
@@ -488,8 +510,8 @@ class RemixEngine:
         self.prog(1.0, "Done")
         return {"path": out_path, "duration": len(y) / SR, "bpm": out_bpm,
                 "key": base["key"], "progression": gen["harmony"]["roman"] if gen else "",
-                "notes": notes, "first_drop_sec": out_t(base.get("first_drop_bar") or 0),
+                "notes": notes, "first_drop_sec": out_t(base.get("first_drop_bar") or 0) - t_off,
                 "window": list(window) if window else None,
-                "sections": [(out_t(x["start_bar"]) - (window[0] if window else 0),
-                              out_t(x["end_bar"]) - (window[0] if window else 0), x["label"])
+                "sections": [(out_t(x["start_bar"]) - t_off - (window[0] if window else 0),
+                              out_t(x["end_bar"]) - t_off - (window[0] if window else 0), x["label"])
                              for x in base["sections"]]}

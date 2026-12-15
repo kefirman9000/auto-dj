@@ -467,6 +467,9 @@ class RemixPanel(QWidget):
         ol.addWidget(self.offset_lbl, 4, 0)
         ol.addWidget(self.offset, 4, 1)
         ol.addWidget(self.key_match, 4, 2, 1, 2)
+        self.trim_a = QCheckBox("Trim to song A (start 16 bars before it, end 8 after)")
+        self.trim_a.setChecked(True)
+        ol.addWidget(self.trim_a, 5, 0, 1, 4)
         row.addWidget(orig, 3)
 
         # ---- tempo & levels
@@ -549,7 +552,7 @@ class RemixPanel(QWidget):
         self.slot_a.title.setText("<b>Song A</b>" if mash else "<b>Song</b>")
         self.slot_a.info.setToolTip("On top: its vocals / music" if mash else "")
         self.slot_b.setVisible(mash)
-        for w in (self.bkeep_lbl, self.bkeep_w, self.offset_lbl, self.offset, self.key_match):
+        for w in (self.bkeep_lbl, self.bkeep_w, self.offset_lbl, self.offset, self.key_match, self.trim_a):
             w.setVisible(mash)
         self.engine.setEnabled(m != "layer")
         self.keep_lbl.setVisible(m != "layer")
@@ -647,7 +650,7 @@ class RemixPanel(QWidget):
             progression=self.prog.text().strip(),
             a_keep=[k for k, cb in self.keep.items() if cb.isChecked()],
             b_keep=[k for k, cb in self.b_keep.items() if cb.isChecked()],
-            offset_bars=self.offset.value(), key_match=self.key_match.isChecked(),
+            offset_bars=self.offset.value(), key_match=self.key_match.isChecked(), trim_to_a=self.trim_a.isChecked(),
             export_stems=self.export_stems.isChecked())
         self.cfg.setValue("mode", m)
         self.cfg.setValue("style", s.style)
