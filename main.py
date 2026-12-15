@@ -58,6 +58,13 @@ def remix_selftest(folder, out):
         assert r["duration"] > 10 and rms > 0.01, f"{name}: empty remix"
         if s.add:
             assert any(n.startswith("new:") for n in r["notes"]), f"{name}: no new parts"
+    from djautomix.mashmix import MashupMix, MashMixSettings
+    mpath = f"{base}_mashmix.wav"
+    r = MashupMix(progress=lambda f, m: print(f"  {f:4.2f} {m}", flush=True)).render(
+        files[:3], MashMixSettings(drop_bars=16, mash_bars=8), mpath)
+    x, _ = sf.read(mpath)
+    print("mashup mix ->", r["notes"], f"{r['duration']:.1f}s rms {float(np.sqrt(np.mean(x ** 2))):.3f}", flush=True)
+    assert len(r["order"]) == 3 and r["duration"] > 30 and float(np.sqrt(np.mean(x ** 2))) > 0.01, "empty mashup mix"
     print("REMIX SELFTEST OK", flush=True)
 
 

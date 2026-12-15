@@ -11,13 +11,14 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QComboBox, QCheckBox, QSpinBox,
     QDoubleSpinBox, QGroupBox, QLineEdit, QFileDialog, QMessageBox, QProgressBar, QFrame, QCompleter,
-    QSizePolicy, QToolButton,
+    QSizePolicy, QToolButton, QListWidget, QListWidgetItem, QAbstractItemView,
 )
 
 from . import studiolab, stems as stem_mod, chords
 from .analysis import analyze_cached
 from .dsp import SR
 from .remix import RemixEngine, RemixSettings, Cancelled, MODE_LABELS, plan_tempo
+from .mashmix import MashupMix, MashMixSettings
 
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".aiff", ".aif", ".opus", ".wma"}
 SECTION_COLORS = {"Intro": "#3b82f6", "Build": "#f59e0b", "Drop": "#ef4444", "Chorus": "#ef4444",
@@ -35,15 +36,16 @@ class AnalyzeThread(QThread):
     done = Signal(str, dict)
     failed = Signal(str, str)
 
-    def __init__(self, path):
+    def __init__(self, path, with_chords=True):
         super().__init__()
         self.path = path
+        self.with_chords = with_chords
 
     def run(self):
         try:
             t = analyze_cached(self.path)
-            c = chords.detect(t)
-            t = dict(t, _chords=c)
+            if self.with_chords:
+                t = dict(t, _chords=chords.detect(t))
             self.done.emit(self.path, t)
         except Exception as e:
             traceback.print_exc()
@@ -73,6 +75,30 @@ class RemixWorker(QThread):
             eng.analyze = lambda p: cached.get(p) or orig(p)     # keeps the detected chords
             r = eng.render(self.s, self.a, self.b, self.out, self.window)
             self.done.emit(r)
+        except Cancelled:
+            self.failed.emit("Cancelled")
+        except Exception as e:
+            traceback.print_exc()
+            self.failed.emit(str(e) or e.__class__.__name__)
+
+
+class MashMixWorker(QThread):
+    progress = Signal(float, str)
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, paths, settings, out, tracks):
+        super().__init__()
+        self.paths, self.s, self.out, self.tracks = paths, settings, out, tracks
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            mx = MashupMix(log=print, progress=lambda f, m: self.progress.emit(f, m), cancel=lambda: self._cancel)
+            self.done.emit(mx.render(self.paths, self.s, self.out, self.tracks))
         except Cancelled:
             self.failed.emit("Cancelled")
         except Exception as e:
@@ -294,17 +320,21 @@ class SectionBar(QWidget):
         W, H = self.width(), self.height()
         strip = 20
         col = [QColor("#9aa4b2")] * W
-        for a, b, lab in self.sections:
+        for sec in self.sections:
+            a, b, lab = sec[:3]
             x0, x1 = a / self.duration * W, b / self.duration * W
             if x1 < 0 or x0 > W:
                 continue
-            c = QColor(SECTION_COLORS.get(lab, "#555"))
+            c = QColor(sec[3] if len(sec) > 3 else SECTION_COLORS.get(lab, "#555"))
             p.fillRect(int(x0), 2, max(1, int(x1 - x0) - 1), strip - 4, c)
             for px in range(max(0, int(x0)), min(W, int(x1))):
                 col[px] = c
             if x1 - x0 > 40:
                 p.setPen(QColor("#ffffff"))
+                p.save()
+                p.setClipRect(int(max(0, x0)), 0, int(x1 - max(0, x0)) - 2, strip)
                 p.drawText(int(max(0, x0)) + 4, strip - 6, lab)
+                p.restore()
         if self.peaks is not None and len(self.peaks):
             mid = strip + (H - strip) / 2
             n = len(self.peaks)
@@ -347,6 +377,7 @@ class RemixPanel(QWidget):
         self.mode = QComboBox()
         for m, lab in MODE_LABELS.items():
             self.mode.addItem(lab, m)
+        self.mode.addItem("Mashup mix (many songs, mashup transitions)", "mashmix")
         self.mode.setCurrentIndex(max(0, self.mode.findData(self.cfg.value("mode", "layer"))))
         self.mode.currentIndexChanged.connect(self._mode_changed)
         head.addWidget(QLabel("Mode:"))
@@ -367,8 +398,12 @@ class RemixPanel(QWidget):
         lay.addWidget(self.slot_a)
         lay.addWidget(self.slot_b)
 
-        row = QHBoxLayout()
-        lay.addLayout(row)
+        self.mm_box = self._mashmix_panel()
+        lay.addWidget(self.mm_box)
+        self.row_w = QWidget()
+        row = QHBoxLayout(self.row_w)
+        row.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.row_w)
 
         # ---- new parts
         gen = QGroupBox("New parts (Studio Lab)")
@@ -542,12 +577,147 @@ class RemixPanel(QWidget):
         bot.addWidget(self.btn_render)
         lay.addLayout(bot)
 
+    def _mashmix_panel(self):
+        box = QGroupBox("Mashup mix: each song plays its drop, then the next song's vocals / music come in over its "
+                        "drums && bass, and the next drop takes over")
+        g = QGridLayout(box)
+        self.mm_list = QListWidget()
+        self.mm_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.mm_list.setDragDropMode(QAbstractItemView.InternalMove)
+        self.mm_list.setMinimumHeight(170)
+        g.addWidget(self.mm_list, 0, 0, 6, 1)
+        bl = QVBoxLayout()
+        for text, fn in (("Add songs…", self._mm_add), ("▲ Up", lambda: self._mm_move(-1)),
+                         ("▼ Down", lambda: self._mm_move(1)), ("Remove", self._mm_remove),
+                         ("Clear", lambda: self.mm_list.clear())):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            bl.addWidget(b)
+        bl.addStretch()
+        g.addLayout(bl, 0, 1, 6, 1)
+        f = QGridLayout()
+        self.mm_order = QComboBox()
+        self.mm_order.addItem("Auto (key, tempo, energy)", "auto")
+        self.mm_order.addItem("Keep my order", "keep")
+        self.mm_drop = QComboBox()
+        for b in (16, 32, 64):
+            self.mm_drop.addItem(f"{b} bars", b)
+        self.mm_drop.setCurrentIndex(1)
+        self.mm_mash = QComboBox()
+        for b in (8, 16, 32):
+            self.mm_mash.addItem(f"{b} bars", b)
+        self.mm_mash.setCurrentIndex(1)
+        self.mm_glide = QSpinBox()
+        self.mm_glide.setRange(1, 32)
+        self.mm_glide.setValue(8)
+        self.mm_glide.setSuffix(" bars")
+        self.mm_engine = QComboBox()
+        self.mm_engine.addItem("Built-in stems (fast)", "dsp")
+        if stem_mod.demucs_available():
+            self.mm_engine.addItem("AI stems - Demucs (clean vocals)", "demucs")
+            self.mm_engine.setCurrentIndex(1)
+        self.mm_key = QCheckBox("Match keys")
+        self.mm_key.setChecked(True)
+        self.mm_riser = QCheckBox("Riser into each drop")
+        self.mm_riser.setChecked(True)
+        rows = (("Order", self.mm_order), ("Each song's drop", self.mm_drop), ("Mashup length", self.mm_mash),
+                ("Back to own tempo / key over", self.mm_glide), ("Stems", self.mm_engine))
+        for i, (lab, w) in enumerate(rows):
+            f.addWidget(QLabel(lab), i, 0)
+            f.addWidget(w, i, 1)
+        f.addWidget(self.mm_key, len(rows), 0)
+        f.addWidget(self.mm_riser, len(rows), 1)
+        g.addLayout(f, 0, 2, 6, 1)
+        g.setColumnStretch(0, 3)
+        self.mm_queue = []
+        self.mm_busy = None
+        return box
+
+    def _mm_paths(self):
+        return [self.mm_list.item(i).data(Qt.UserRole) for i in range(self.mm_list.count())]
+
+    def _mm_add(self):
+        ps, _ = QFileDialog.getOpenFileNames(self, "Add songs", "",
+                                             "Audio (" + " ".join("*" + x for x in sorted(AUDIO_EXT)) + ")")
+        self._mm_add_paths(ps)
+
+    def _mm_add_paths(self, paths):
+        have = set(self._mm_paths())
+        for p in paths:
+            if os.path.splitext(p)[1].lower() not in AUDIO_EXT or p in have:
+                continue
+            it = QListWidgetItem(os.path.basename(p) + "   · analyzing…")
+            it.setData(Qt.UserRole, p)
+            self.mm_list.addItem(it)
+            have.add(p)
+            if p in self.tracks:
+                self._mm_label(p)
+            else:
+                self.mm_queue.append(p)
+        self._mm_next()
+
+    def _mm_next(self):
+        if self.mm_busy or not self.mm_queue:
+            return
+        p = self.mm_queue.pop(0)
+        th = AnalyzeThread(p, with_chords=False)
+        self.mm_busy = th
+        th.done.connect(lambda path, t: (self.tracks.__setitem__(path, t), self._mm_label(path)))
+        th.failed.connect(lambda path, e: self._mm_label(path, f"can't analyze: {e}"))
+        th.finished.connect(self._mm_finished)
+        self.status.setText(f"Analyzing {os.path.basename(p)}…")
+        th.start()
+
+    def _mm_finished(self):
+        self.mm_busy = None
+        if not self.mm_queue:
+            self.status.setText("Ready.")
+        self._mm_next()
+
+    def _mm_label(self, path, err=None):
+        for i in range(self.mm_list.count()):
+            it = self.mm_list.item(i)
+            if it.data(Qt.UserRole) == path:
+                t = self.tracks.get(path)
+                if err or not t:
+                    it.setText(f"{os.path.basename(path)}   · {err or '?'}")
+                else:
+                    it.setText(f"{t['title']}   · {t['bpm']:.0f} BPM · {t['key']} ({t['camelot']}) · {fmt(t['duration'])}")
+
+    def _mm_move(self, d):
+        r = self.mm_list.currentRow()
+        if r < 0 or not (0 <= r + d < self.mm_list.count()):
+            return
+        it = self.mm_list.takeItem(r)
+        self.mm_list.insertItem(r + d, it)
+        self.mm_list.setCurrentRow(r + d)
+        self.mm_order.setCurrentIndex(1)
+
+    def _mm_remove(self):
+        for it in self.mm_list.selectedItems():
+            self.mm_list.takeItem(self.mm_list.row(it))
+
+    def mm_settings(self):
+        return MashMixSettings(order=self.mm_order.currentData(), drop_bars=self.mm_drop.currentData(),
+                               mash_bars=self.mm_mash.currentData(), glide_bars=self.mm_glide.value(),
+                               stems_engine=self.mm_engine.currentData(), key_match=self.mm_key.isChecked(),
+                               risers=self.mm_riser.isChecked())
+
     # ---------------------------------------------------------- behaviour
     def m(self):
         return self.mode.currentData()
 
     def _mode_changed(self, *_):
         m = self.m()
+        mm = m == "mashmix"
+        self.mm_box.setVisible(mm)
+        self.row_w.setVisible(not mm)
+        self.slot_a.setVisible(not mm)
+        self.btn_preview.setText("⚡ Preview the first mashup" if mm else "⚡ Preview (40 s at the drop)")
+        self.btn_render.setText("💾 Render mix…" if mm else "💾 Render remix…")
+        if mm:
+            self.slot_b.setVisible(False)
+            return
         mash = m == "mashup"
         self.slot_a.title.setText("<b>Song A</b>" if mash else "<b>Song</b>")
         self.slot_a.info.setToolTip("On top: its vocals / music" if mash else "")
@@ -593,6 +763,16 @@ class RemixPanel(QWidget):
 
     def handle_drop(self, paths):
         """Songs dropped on the window while this tab is showing."""
+        if self.m() == "mashmix":
+            files = []
+            for p in paths:
+                if os.path.isdir(p):
+                    for root, _d, fs in os.walk(p):
+                        files += [os.path.join(root, f) for f in sorted(fs)]
+                else:
+                    files.append(p)
+            self._mm_add_paths(files)
+            return
         paths = [p for p in paths if os.path.splitext(p)[1].lower() in AUDIO_EXT]
         if not paths:
             return
@@ -660,6 +840,8 @@ class RemixPanel(QWidget):
     def start(self, preview):
         if self.worker and self.worker.isRunning():
             return
+        if self.m() == "mashmix":
+            return self._start_mashmix(preview)
         a = self.slot_a.path
         b = self.slot_b.path if self.m() == "mashup" else None
         if not a or (self.m() == "mashup" and not b):
@@ -702,6 +884,41 @@ class RemixPanel(QWidget):
         self._busy(True)
         self.worker.start()
 
+    def _start_mashmix(self, preview):
+        paths = self._mm_paths()
+        if len(paths) < 2:
+            QMessageBox.information(self, "Mashup mix", "Add at least two songs.")
+            return
+        if self.mm_queue or self.mm_busy:
+            QMessageBox.information(self, "Mashup mix", "Still analyzing songs, one moment.")
+            return
+        s = self.mm_settings()
+        if preview:
+            from .cleanup import temp_dir
+            out = os.path.join(temp_dir(), "mashmix_preview.wav")
+            if s.order == "auto":
+                from .planner import Settings as PS, order_tracks
+                T = [self.tracks.get(p) or analyze_cached(p) for p in paths]
+                paths = [paths[i] for i in order_tracks(T, PS(order_mode="auto"))]
+                s.order = "keep"
+            paths = paths[:2]
+            s.drop_bars, s.intro_bars, s.outro_bars = 16, 4, 8
+        else:
+            d = os.path.dirname(paths[0])
+            out, _ = QFileDialog.getSaveFileName(self, "Save mashup mix", os.path.join(d, "Mashup mix.mp3"),
+                                                 "MP3 (*.mp3);;WAV (*.wav);;FLAC (*.flac)")
+            if not out:
+                return
+        if self.player:
+            self.player.stop()
+        self.worker = MashMixWorker(paths, s, out, self.tracks)
+        self.worker.progress.connect(lambda f, msg: (self.progress.setValue(int(f * 100)), self.status.setText(msg)))
+        self.worker.done.connect(lambda r: self._done(r, preview))
+        self.worker.failed.connect(self._failed)
+        self.worker.finished.connect(lambda: self._busy(False))
+        self._busy(True)
+        self.worker.start()
+
     def _busy(self, b):
         self.btn_render.setEnabled(not b)
         self.btn_preview.setEnabled(not b)
@@ -715,9 +932,14 @@ class RemixPanel(QWidget):
     def _done(self, r, preview):
         self.last = r
         self.progress.setValue(100)
-        self.status.setText("Preview ready." if preview else f"Saved {os.path.basename(r['path'])}")
-        self.result_lbl.setText(f"{r['bpm']:.1f} BPM · {r['key']}" + (f" · chords {r['progression']}" if r['progression'] else "")
-                                + " · " + " · ".join(r["notes"]))
+        self.status.setText("Preview ready." if preview else f"Saved {os.path.basename(r['path'])}"
+                            + (" (+ tracklist)" if "order" in r and not preview else ""))
+        if "bpm" in r:
+            self.result_lbl.setText(f"{r['bpm']:.1f} BPM · {r['key']}" + (f" · chords {r['progression']}" if r['progression'] else "")
+                                    + " · " + " · ".join(r["notes"]))
+        else:
+            self.result_lbl.setText(f"{len(r['order'])} songs · {fmt(r['duration'])}<br>" + "<br>".join(r["notes"]))
+        self.result_lbl.setMinimumHeight(self.result_lbl.heightForWidth(max(200, self.result_lbl.width())))
         self.bar.set_result(r["sections"], r["duration"], r["path"])
         if self.player:
             try:

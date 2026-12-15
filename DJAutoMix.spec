@@ -38,7 +38,7 @@ if os.path.isdir(_SL):
 else:
     print("WARNING: ./studiolab not found - building without the remix generator")
 
-hiddenimports += ["djautomix.remix", "djautomix.remix_gui", "djautomix.studiolab", "djautomix.chords"]
+hiddenimports += ["djautomix.remix", "djautomix.remix_gui", "djautomix.studiolab", "djautomix.chords", "djautomix.mashmix"]
 hiddenimports += ["sklearn.utils._typedefs", "sklearn.neighbors._partition_nodes",
                   "scipy.special._cdflib", "djautomix.analysis", "djautomix.editor", "djautomix.stems"]
 
