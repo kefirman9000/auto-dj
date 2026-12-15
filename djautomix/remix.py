@@ -496,7 +496,7 @@ class RemixEngine:
             os.makedirs(sd, exist_ok=True)
             for k, v in layers.items():
                 sf.write(os.path.join(sd, k + ".wav"), np.clip(v * g, -1, 1), SR, subtype="PCM_24")
-        lim = Limiter(ceiling_db=-2.0 if (out_path or "").lower().endswith(".mp3") else -1.0)   # MP3 overshoots
+        lim = Limiter(ceiling_db=-1.0)
         y = np.concatenate([lim.process(mix * g), lim.flush()])[lim.latency:lim.latency + len(mix)]
         if not window:
             nz = np.flatnonzero(np.abs(y).max(axis=1) > 1e-4)

@@ -283,7 +283,10 @@ def mp3_supported():
 def _to_mp3(wav, mp3):
     if "MP3" in sf.available_formats():
         data, sr = sf.read(wav, dtype="float32")
-        sf.write(mp3, data, sr, format="MP3")
+        try:   # 320 kbps CBR: the default (~150 kbps VBR) sounds worse and overshoots limited peaks by ~3 dB
+            sf.write(mp3, data, sr, format="MP3", compression_level=0.0, bitrate_mode="CONSTANT")
+        except TypeError:          # older soundfile
+            sf.write(mp3, data, sr, format="MP3")
         return
     ff = find_ffmpeg()
     if not ff:

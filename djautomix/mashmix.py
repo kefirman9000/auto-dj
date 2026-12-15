@@ -298,7 +298,7 @@ class MashupMix:
             self.prog(0.9, "Mastering")
             lvl = self._loud(mm)
             gain = 10 ** ((-10.0 - lvl) / 20)
-            lim = Limiter(ceiling_db=-2.0 if out_path.lower().endswith(".mp3") else -1.0)   # MP3 overshoots
+            lim = Limiter(ceiling_db=-1.0)
             wav = out_path if not out_path.lower().endswith(".mp3") else out_path[:-4] + ".wav"
             end = int((songs[-1]["end"] + 0.5) * SR)
             with sf.SoundFile(wav, "w", SR, 2, subtype="PCM_16" if wav.lower().endswith(".wav") else None) as f:
