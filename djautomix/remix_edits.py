@@ -78,6 +78,14 @@ def auto_plan(track, s):
         if role == "drop" and prev != "drop":
             n_drops += 1
         prev = role
+    # slivers (under 4 bars, left over when a long section is cut into 8-bar phrases) join the phrase before
+    merged = []
+    for b0, nb, role in phr:
+        if merged and nb < 4 and role not in ("build", "outro") and merged[-1][0] + merged[-1][1] == b0:
+            merged[-1] = (merged[-1][0], merged[-1][1] + nb, merged[-1][2])
+        else:
+            merged.append((b0, nb, role))
+    phr = merged
     where0 = getattr(s, "switch_where", "off") if getattr(s, "switch_style", "") else "off"
     if where0 == "half" or (where0 == "2nd" and n_drops < 2):
         # the switch-up comes halfway through a drop: drops of 16+ bars are cut in two phrases
@@ -446,7 +454,7 @@ def find_hooks(src, rows, out_t, n_bars, length=2):
     feats, en = [], []
     for b in range(n_bars):
         a, e = fr(out_t(b)), fr(out_t(b + 1))
-        if e - a < 8 or e > C.shape[1]:
+        if a < 0 or e - a < 8 or e > C.shape[1]:
             feats.append(np.zeros(12 * 8))
             en.append(0.0)
             continue
