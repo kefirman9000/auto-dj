@@ -378,10 +378,28 @@ class RemixEngine:
         from . import screw
         t = self.analyze(song)
         ss = screw.ScrewSettings(**(s.screw or {})) if not isinstance(s.screw, screw.ScrewSettings) else s.screw
+        if isinstance(ss.beat_parts, list):
+            ss.beat_parts = tuple(ss.beat_parts)
         ss.seed = int(s.seed)
         self.prog(0.05, "Loading audio")
         x = load_stereo(t["path"])
-        y, info = screw.render(t, x, ss, log=self.log, progress=lambda f, m: self.prog(0.05 + 0.85 * f, m))
+        top, make_beat = None, None
+        if ss.beat and ss.beat_parts and studiolab.available():
+            st = self._separate(x, s.stems_engine, ["music"], t["path"])
+            topk = [k for k in st if k not in ("drums", "bass")]
+            top = sum(st[k] for k in topk) if topk else None
+
+            def make_beat(out_bpm, semis):
+                lo, hi = studiolab.style_bpm(ss.beat)
+                mult = _best_mult(out_bpm, lo, hi)
+                h = dict(self.harmony(t, s))
+                h["pc"] = (int(h.get("pc", t["pc"])) + int(semis)) % 12
+                tt = dict(t, _chords=h, pc=(t["pc"] + int(semis)) % 12)
+                tt["key"] = f"{t['key']} {semis:+d} st"
+                return self._gen(tt, s, out_bpm, mult, 0.2, 0.5, style=ss.beat, add=list(ss.beat_parts),
+                                 kit=ss.beat_kit), mult
+        y, info = screw.render(t, x, ss, log=self.log, progress=lambda f, m: self.prog(0.05 + 0.85 * f, m),
+                               top=top, make_beat=make_beat)
         if window == "drop":
             window = (max(0.0, info["first_drop_sec"] - 8 * 240.0 / info["bpm"]), 40.0)
         if window:

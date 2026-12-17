@@ -1,6 +1,8 @@
-"""Chopped & Screwed: the song slowed down (pitch following the speed, like a turntable at the wrong speed),
-chopped on the beat the way DJ Screw did with two copies of the same record, with brakes, echo throws and the
-warm, dark, a-bit-worn sound of a tape.
+"""Chopped & Screwed: a slowed-down 808 switch-up of the song. The song is slowed (pitch following the speed,
+in whole semitones so it stays in tune), an 808 beat from Studio Lab (Switch-up 808 by default, in double time
+over the slowed tempo: rolling hats, half-time 808s) takes over its drums and bass after the intro, and it is
+chopped in whole bars the way DJ Screw did with two copies of the record: 1- and 2-bar back-ups, and "ch-ch-ch"
+quarter-note chops on the next downbeat (the beat drops out for that bar, then slams back in).
 
 Pipeline (all on the song's own beat grid, so every chop lands on a beat):
   1. chop plan   per 4-bar phrase (more in hooks / drops, fewer in verses, none in the intro): "back it up"
@@ -20,15 +22,21 @@ import numpy as np
 from .dsp import SR
 
 PRESETS = {
-    "classic": dict(label="Classic DJ Screw", slow="classic", rate=0.75, semis=0.0, chop=0.55, lowpass=0.35,
-                    vinyl=0.2, reverb=0.15, saturation=0.3, sub=0.4, width=1.0, echo=0.5, glide=True, brake=True),
-    "slowed": dict(label="Slowed + reverb", slow="classic", rate=0.82, semis=0.0, chop=0.0, lowpass=0.15,
-                   vinyl=0.1, reverb=0.55, saturation=0.1, sub=0.3, width=1.2, echo=0.2, glide=False, brake=True),
-    "aggressive": dict(label="Aggressive chopping", slow="classic", rate=0.72, semis=0.0, chop=0.9, lowpass=0.3,
-                       vinyl=0.25, reverb=0.1, saturation=0.45, sub=0.5, width=1.0, echo=0.4, glide=True,
-                       brake=True),
-    "dreamy": dict(label="Atmospheric / dreamy", slow="hybrid", rate=0.8, semis=-1.0, chop=0.25, lowpass=0.5,
-                   vinyl=0.3, reverb=0.7, saturation=0.15, sub=0.35, width=1.3, echo=0.8, glide=True, brake=True),
+    "classic": dict(label="Screwed 808 switch-up", slow="classic", rate=0.75, semis=0.0, chop=0.55, lowpass=0.3,
+                    vinyl=0.15, reverb=0.15, saturation=0.25, sub=0.3, width=1.0, echo=0.5, glide=False, brake=True,
+                    beat="switchup_808", rolls=False),
+    "slowed": dict(label="Slowed + reverb (no new beat)", slow="classic", rate=0.82, semis=0.0, chop=0.0,
+                   lowpass=0.15, vinyl=0.1, reverb=0.55, saturation=0.1, sub=0.3, width=1.2, echo=0.2, glide=False,
+                   brake=True, beat="", rolls=False),
+    "aggressive": dict(label="Hard 808 + heavy chops", slow="classic", rate=0.75, semis=0.0, chop=0.9, lowpass=0.25,
+                       vinyl=0.15, reverb=0.1, saturation=0.4, sub=0.4, width=1.0, echo=0.4, glide=False,
+                       brake=True, beat="switchup_808_hard", rolls=True),
+    "dreamy": dict(label="Wave / dreamy", slow="hybrid", rate=0.8, semis=-1.0, chop=0.3, lowpass=0.45,
+                   vinyl=0.25, reverb=0.6, saturation=0.15, sub=0.3, width=1.3, echo=0.8, glide=False, brake=True,
+                   beat="ethereal_wave", rolls=False),
+    "slab": dict(label="Houston slab (Studio Lab's screwed genre)", slow="classic", rate=0.75, semis=0.0, chop=0.55,
+                 lowpass=0.35, vinyl=0.2, reverb=0.15, saturation=0.3, sub=0.4, width=1.0, echo=0.5, glide=False,
+                 brake=True, beat="screwed_slab", rolls=False),
 }
 SLOW_MODES = [("classic", "Classic (pitch follows speed)"), ("modern", "Modern (time-stretch, own pitch)"),
               ("hybrid", "Hybrid (classic + extra pitch)")]
@@ -51,8 +59,13 @@ class ScrewSettings:
     sub: float = 0.4
     width: float = 1.0
     echo: float = 0.5           # echo throws at phrase ends 0..1
-    glide: bool = True          # the intro slows down from full speed
+    glide: bool = False         # the intro slows down from full speed (only without a new beat)
     brake: bool = True          # turntable brake at the end
+    beat: str = "switchup_808"  # Studio Lab genre for the 808 beat ("" = just the slowed song)
+    beat_parts: tuple = ("drums", "bass")
+    beat_kit: str = ""
+    beat_db: float = 0.0
+    rolls: bool = False         # also rolled bars (the phrase's last beat in quarters, 8ths, 16ths)
     seed: int = 1
 
     @classmethod
@@ -60,6 +73,19 @@ class ScrewSettings:
         p = {k: v for k, v in PRESETS.get(name, PRESETS["classic"]).items() if k != "label"}
         p.update(over)
         return cls(**p)
+
+    def total_semis(self):
+        """Whole semitones the song moves (classic / hybrid: from the speed; snapped so it stays in tune)."""
+        st = 0.0 if self.slow == "modern" else 12 * math.log2(self.rate)
+        if self.slow != "classic":
+            st += self.semis
+        return int(round(st))
+
+    def tuned_rate(self):
+        """The speed nearest to `rate` that moves the pitch by whole semitones (classic / hybrid)."""
+        if self.slow == "modern":
+            return float(self.rate)
+        return float(2 ** (round(12 * math.log2(self.rate)) / 12))
 
 
 # ------------------------------------------------------------------ 1. chop plan
@@ -322,74 +348,152 @@ def echo_throws(y, times, beat, amount):
 
 
 # ------------------------------------------------------------------ the whole thing
-def render(track, x, s, log=print, progress=None):
-    """track: Auto DJ analysis; x: (n, 2) the song at SR. -> (audio, info)."""
-    from .remix import stretch, loud_db
+def render(track, x, s, log=print, progress=None, top=None, make_beat=None):
+    """track: Auto DJ analysis; x: (n, 2) the song at SR; top: the song without its drums & bass (for under the
+    new beat); make_beat(out_bpm, semis) -> (studio lab parts, mult) or None. -> (audio, info)."""
+    from .remix import stretch, loud_db, Arranger, phrases
     from .remix_edits import tape_stop
     prog = progress or (lambda f, m: None)
     dur = len(x) / SR
     per = 60.0 / track["bpm"]
     ref = loud_db(x)
+    want_beat = bool(s.beat) and make_beat is not None
+    rate = s.tuned_rate()
+    semis = s.total_semis()
 
-    # 1-2: chops on the original's beat grid
-    prog(0.1, "Chopping on the beat")
-    plan = chop_plan(track, s) if s.chop > 0 else []
-    kicks = None
-    if plan:
-        from .analysis import kick_onsets
-        kicks = kick_onsets(x.mean(axis=1).astype(np.float32), SR)
-    segs = build_edits(track, plan, dur, kicks)
-    y = render_edits(x, segs)
-    bars_src = list(track["bar_times"])
-    bars_ed = map_times(segs, bars_src)
+    # 1-2: chops in whole bars, cut on the kick
+    prog(0.05, "Chopping in whole bars")
+    plan = bar_chop_plan(track, s) if s.chop > 0 else []
+    from .analysis import kick_onsets
+    kicks = kick_onsets(x.mean(axis=1).astype(np.float32), SR) if plan else None
+    segs, bars = bar_edits(track, plan, dur, kicks)
+    roles_ = roles_by_bar(track)
+    roles = type("R", (), {"__getitem__": lambda self, b: roles_[min(max(0, b), len(roles_) - 1)]})()
 
-    # 3: slow it down
-    prog(0.35, "Screwing it down")
-    first = float(track.get("first_drop_bar") or 0)
-    if s.slow == "modern":
-        y = stretch(y, s.rate, s.semis)
-        to_out = lambda te: te / s.rate
-    else:
-        glide = 0.0
-        if s.glide and len(bars_ed) > 4:
-            glide = max(2.0, min(bars_ed[min(4, len(bars_ed) - 1)], 12.0))
-        y, pos = slow_classic(y, s, glide)
+    def slow(z, glide_s=0.0):
+        if s.slow == "modern":
+            return stretch(z, rate, semis), None
+        zz, pos_ = slow_classic(z, ScrewSettings(**{**asdict(s), "rate": rate}), glide_s)
+        if s.slow == "hybrid" and abs(semis - 12 * math.log2(rate)) > 1e-3:
+            zz = stretch(zz, 1.0, semis - 12 * math.log2(rate))
+        return zz, pos_
+
+    prog(0.15, "Screwing it down")
+    glide = 0.0
+    if s.glide and not want_beat and len(bars) > 4:
+        glide = max(2.0, min(bars[4][0], 12.0))
+    full, pos = slow(render_edits(x, segs), glide)
+    if pos is not None and glide > 0:
         to_out = lambda te: float(np.searchsorted(pos, te * SR)) / SR
-        if s.slow == "hybrid" and abs(s.semis) > 1e-3:
-            y = stretch(y, 1.0, s.semis)
-    out_bpm = track["bpm"] * s.rate
-    beat = per / s.rate
-    bar_out = [to_out(t) for t in bars_ed]
+    else:
+        to_out = lambda te: te / rate
+    bar_out = [to_out(e) for e, _, _ in bars]
+    out_bpm = track["bpm"] * rate
+    beat = per / rate
+    n_out = len(full)
 
-    # 4: colour
+    # 3: the 808 beat, arranged run by run on the chopped bars (chord loop in phase with the song's bars)
+    beat_mix = None
+    notes_beat = []
+    if want_beat:
+        prog(0.3, f"Writing the 808 beat ({s.beat})")
+        got = make_beat(out_bpm, semis)
+        if got is not None:
+            G, mult = got
+            ar = Arranger(G, G["bar_sec"], mult, G["prog_bars"])
+            groups = [g for g in s.beat_parts if g in G["stems"]]
+            beat_mix = {g: np.zeros((n_out, 2), np.float32) for g in groups}
+            phr = phrases(track)
+            start = next((i for i, (_, b, _) in enumerate(bars) if b is not None and roles[b] != "intro"), len(bars))
+            i = start
+            while i < len(bars):
+                e0, b0, on = bars[i]
+                if b0 is None or not on:
+                    i += 1
+                    continue
+                j = i
+                while j + 1 < len(bars) and bars[j + 1][1] == bars[j][1] + 1:
+                    j += 1
+                lo_b, hi_b = b0, bars[j][1] + 1
+                ph = [(max(a, lo_b), min(a + n, hi_b) - max(a, lo_b), r) for a, n, r in phr
+                      if a < hi_b and a + n > lo_b]
+                t_run = bar_out[i]
+                bt0 = float(track["bar_times"][b0])
+                ot = lambda b, t_run=t_run, bt0=bt0: t_run + (float(track["bar_times"][min(b, len(track["bar_times"]) - 1)])
+                                                         + max(0, b - len(track["bar_times"]) + 1) * 4 * per - bt0) / rate
+                parts = ar.build(ph, ot, n_out, G["harmony"]["phase"], groups)
+                end_t = bar_out[j] + 4 * beat
+                cut = min(n_out, int(end_t * SR))
+                for g, v in parts.items():
+                    v[cut:] = 0                       # each run stops at its own last bar (the next one may be a chop)
+                    beat_mix[g] += v
+                i = j + 1
+            tot = sum(beat_mix.values())
+            if np.any(tot):
+                g_ = 10 ** ((ref - 3.0 + float(s.beat_db) - loud_db(tot)) / 20)
+                beat_mix = {k: v * g_ for k, v in beat_mix.items()}
+                notes_beat.append(f"808 beat: {', '.join(groups)} ({G['info']['style']}, {out_bpm * mult:.0f} BPM"
+                                  + (f" = {'double' if mult == 2 else 'half'} time" if mult != 1 else "")
+                                  + f", chords {G['harmony']['roman']})")
+            else:
+                beat_mix = None
+
+    # the song: whole where there's no new beat (intro, chop bars), without its own drums & bass under the 808
     prog(0.6, "Tape, vinyl and space")
-    roles = roles_by_bar(track)
+    song = full
+    if beat_mix is not None and top is not None:
+        top_s, _ = slow(render_edits(top, segs), glide)
+        top_s = top_s[:n_out] if len(top_s) >= n_out else np.vstack([top_s, np.zeros((n_out - len(top_s), 2), np.float32)])
+        on = np.zeros(n_out, np.float32)
+        for k, (e, b, onb) in enumerate(bars):
+            if b is not None and onb and roles[b] != "intro":
+                a_ = int(bar_out[k] * SR)
+                z = int((bar_out[k + 1] if k + 1 < len(bars) else n_out / SR) * SR)
+                on[a_:min(n_out, z)] = 1.0
+        r_ = int(0.008 * SR)
+        on = np.convolve(on, np.ones(r_) / r_, mode="same").astype(np.float32)[:, None]
+        song = full * (1 - on) + top_s * on * 1.15
+
     dark, throws = [], []
-    for b in range(len(roles)):
-        if roles[b] in ("break", "intro", "outro") and b + 1 < len(bar_out):
-            dark.append((bar_out[b], bar_out[b + 1]))
-        # echo throws: the end of phrases going into breakdowns / builds, and every 8 bars of verses
-        if b + 1 < len(bar_out) and b % 4 == 3 and s.echo > 0:
-            nxt = roles[b + 1] if b + 1 < len(roles) else "outro"
+    for k, (e, b, onb) in enumerate(bars):
+        if b is None or k + 1 >= len(bars):
+            continue
+        if roles[b] in ("break", "intro", "outro"):
+            dark.append((bar_out[k], bar_out[k + 1]))
+        nb_ = bars[k + 1][1]
+        if s.echo > 0 and nb_ is not None and b % 4 == 3 and nb_ == b + 1:
+            nxt = roles[nb_]
             if (nxt in ("break", "build") and roles[b] != nxt) or (roles[b] == "verse" and b % 8 == 7 and s.echo >= 0.5):
-                throws.append(bar_out[b + 1])
+                throws.append(bar_out[k + 1])
     pb = _pb()
-    if pb is not None and s.sub > 0:
-        y = pb.Pedalboard([pb.LowShelfFilter(cutoff_frequency_hz=90, gain_db=6.0 * s.sub, q=0.7)])(
-            np.ascontiguousarray(y.T), SR).T.astype(np.float32)
-    y = saturate(y, s.saturation)
-    y = echo_throws(y, throws, beat, s.echo)
-    y = lowpass_automated(y, float(s.lowpass) * 0.9, dark)
+    song = saturate(song, s.saturation)
+    song = echo_throws(song, throws, beat, s.echo)
+    song = lowpass_automated(song, float(s.lowpass) * 0.9, dark)
     if pb is not None and s.reverb > 0:
-        y = pb.Pedalboard([pb.Reverb(room_size=0.55 + 0.35 * s.reverb, damping=0.6, wet_level=0.12 + 0.33 * s.reverb,
-                                     dry_level=1.0 - 0.25 * s.reverb, width=1.0)])(
-            np.ascontiguousarray(np.vstack([y, np.zeros((int(2.5 * SR), 2), np.float32)]).T), SR).T.astype(np.float32)
-    y = widen(y, s.width)
+        song = pb.Pedalboard([pb.Reverb(room_size=0.55 + 0.35 * s.reverb, damping=0.6, wet_level=0.12 + 0.33 * s.reverb,
+                                        dry_level=1.0 - 0.25 * s.reverb, width=1.0)])(
+            np.ascontiguousarray(np.vstack([song, np.zeros((int(2.5 * SR), 2), np.float32)]).T), SR).T.astype(np.float32)
+    song = widen(song, s.width)
+    y = song
+    if beat_mix is not None:
+        bsum = sum(beat_mix.values())
+        import os as _os
+        if _os.environ.get("DJAM_DEBUG_BEAT"):
+            import soundfile as _sf
+            _sf.write(_os.environ["DJAM_DEBUG_BEAT"], bsum, SR)
+            _sf.write(_os.environ["DJAM_DEBUG_BEAT"] + ".song.wav", song[:len(bsum)], SR)
+        bsum = saturate(bsum, 0.5 * s.saturation)
+        if len(y) < len(bsum):
+            y = np.vstack([y, np.zeros((len(bsum) - len(y), 2), np.float32)])
+        y = y.copy()
+        y[:len(bsum)] += bsum
+    if pb is not None and s.sub > 0:
+        y = pb.Pedalboard([pb.LowShelfFilter(cutoff_frequency_hz=90, gain_db=5.0 * s.sub, q=0.7)])(
+            np.ascontiguousarray(y.T), SR).T.astype(np.float32)
     cr = crackle(len(y), s.vinyl, int(s.seed))
     if cr is not None:
         y = y + cr
     if s.brake:
-        # the brake: the last bar of the song slows to a stop over 2 beats
         nz = np.flatnonzero(np.abs(y).max(axis=1) > 1e-3)
         end = (nz[-1] / SR) if len(nz) else len(y) / SR
         last_bar = [t for t in bar_out if t < end - 2 * beat]
@@ -403,21 +507,109 @@ def render(track, x, s, log=print, progress=None):
     counts = {}
     for _, k in plan:
         counts[k] = counts.get(k, 0) + 1
-    names = {"back1": "1-beat back-ups", "back2": "2-beat back-ups", "half": "double back-ups",
-             "stutter": "ch-ch stutters", "bar": "bar repeats", "stop": "stop chops"}
-    pitch = 12 * math.log2(s.rate) if s.slow != "modern" else 0.0
-    pitch += s.semis if s.slow != "classic" else 0.0
-    notes = [f"screwed: {s.rate * 100:.0f}% speed, {pitch:+.1f} semitones ({dict(SLOW_MODES)[s.slow].split(' (')[0].lower()})",
-             f"{track['bpm']:.1f} -> {out_bpm:.1f} BPM"]
+    notes = [f"screwed: {rate * 100:.1f}% speed, {semis:+d} semitones ({dict(SLOW_MODES)[s.slow].split(' (')[0].lower()})",
+             f"{track['bpm']:.1f} -> {out_bpm:.1f} BPM"] + notes_beat
     if plan:
-        notes.append("chops: " + ", ".join(f"{c} {names[k]}" for k, c in sorted(counts.items(), key=lambda kv: -kv[1])))
+        notes.append("chops: " + ", ".join(f"{c} {BAR_CHOPS[k]}" for k, c in sorted(counts.items(), key=lambda kv: -kv[1])))
     if throws:
         notes.append(f"{len(throws)} echo throws")
-    info = {"bpm": out_bpm, "notes": notes, "bar_out": bar_out, "plan": plan, "pitch": pitch,
-            "first_drop_sec": bar_out[int(first)] if bar_out and first < len(bar_out) else 0.0}
-    prog(0.9, "Mixing")
+    first = int(track.get("first_drop_bar") or 0)
+    fd = next((bar_out[k] for k, (_, b, _) in enumerate(bars) if b == first), 0.0)
+    src_bar_out = {}
+    for k, (_, b, _) in enumerate(bars):
+        if b is not None and b not in src_bar_out:
+            src_bar_out[b] = bar_out[k]
+    info = {"bpm": out_bpm, "notes": notes, "bar_out": [src_bar_out.get(b, 0.0) for b in range(len(track["bar_times"]))],
+            "plan": plan, "pitch": semis, "first_drop_sec": fd}
+    prog(0.95, "Mixing")
     return y, info
 
 
 def settings_dict(s):
     return asdict(s)
+
+
+# ------------------------------------------------------------------ bar-level chops (the screwed 808 version)
+BAR_CHOPS = {"back1": "1-bar back-ups", "back2": "2-bar back-ups", "quarter": "ch-ch-ch quarter chops",
+             "roll": "rolled bars"}
+
+
+def bar_chop_plan(track, s):
+    """-> [(bar p, kind)]: a whole bar (or two) inserted just before bar p. Phrase ends (every 8 bars, every 4 in
+    heavy sections when the intensity is high); none in the intro."""
+    rng = np.random.default_rng(int(s.seed) * 31 + 7)
+    roles = roles_by_bar(track)
+    n = len(roles)
+    plan, last = [], None
+    for p in range(4, n - 1, 4):
+        role = roles[p - 1]
+        w = ROLE_CHOP.get(role, 0.5) * float(s.chop)
+        if w <= 0 or roles[p] == "intro":
+            continue
+        if p % 8 and not (w > 0.6 and role == "drop"):
+            continue                                  # 4-bar ends only in the busiest drops
+        new_section = roles[p] != roles[p - 1]
+        if rng.random() > min(0.95, w * (1.3 if new_section else 0.9)):
+            continue
+        kinds = ["back2", "back1", "quarter"] + (["roll"] if s.rolls else [])
+        pr = np.array([0.38, 0.3, 0.32 if new_section else 0.18] + ([0.2] if s.rolls else []))
+        if last in kinds:
+            pr[kinds.index(last)] *= 0.35
+        k = str(rng.choice(kinds, p=pr / pr.sum()))
+        plan.append((p, k))
+        last = k
+    return plan
+
+
+def bar_edits(track, plan, dur, kicks=None):
+    """The song cut in whole bars: -> (segs for render_edits, bars) where bars = [(edited_start, src_bar or None,
+    beat_on)] for every bar of the edited song. Inserted bars are exactly one bar long, so the grid never breaks."""
+    per = 60.0 / track["bpm"]
+    bar = 4 * per
+    bt = [float(x) for x in track["bar_times"]]
+    snap = snapper(kicks, per)
+    nb = len(bt)
+    segs, bars = [], []
+    cur, pos = 0.0, 0.0                               # source time / edited time of the current play run
+
+    def play_to(t, b_from, b_to):
+        nonlocal cur, pos
+        segs.append((cur, t, "play"))
+        for b in range(b_from, b_to):
+            if bt[b] >= cur - 1e-6 and bt[b] < t - 1e-6:
+                bars.append((pos + bt[b] - cur, b, True))
+        pos += t - cur
+        cur = t
+
+    b_done = 0
+    for p, kind in plan:
+        if p >= nb or p < 2:
+            continue
+        t = snap(bt[p])
+        if t <= cur + 2 * bar or t >= dur - bar:
+            continue
+        play_to(t, b_done, p)
+        b_done = p
+        if kind in ("back1", "back2"):
+            k = 1 if kind == "back1" else 2
+            for j in range(k):
+                a = t - (k - j) * bar
+                segs.append((a, a + bar, "chop"))
+                bars.append((pos, p - k + j, True))
+                pos += bar
+        elif kind == "quarter":                       # the next downbeat: ch - ch - ch - (ch)
+            for j in range(3):
+                segs.append((t, t + per, "chop"))
+            segs.append((t, t + per / 2, "chop"))
+            segs.append((None, per / 2, "rest"))
+            bars.append((pos, None, False))
+            pos += bar
+        elif kind == "roll":                          # the phrase's last beat: 2 quarters, 2 8ths, 4 16ths
+            a = t - per
+            for L, n_ in ((per, 2), (per / 2, 2), (per / 4, 4)):
+                for _ in range(n_):
+                    segs.append((a, a + L, "chop"))
+            bars.append((pos, None, False))
+            pos += bar
+    play_to(dur, b_done, nb)
+    return segs, bars

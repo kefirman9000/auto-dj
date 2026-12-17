@@ -824,7 +824,7 @@ class RemixPanel(QWidget):
 
     def _screw_panel(self):
         from . import screw
-        box = QGroupBox("Chopped && Screwed: the song slowed down, chopped on the beat, with tape, vinyl and space")
+        box = QGroupBox("Chopped && Screwed: a slowed-down 808 switch-up of the song, chopped in whole bars")
         g = QGridLayout(box)
         self.cs_preset = QComboBox()
         for k, p in screw.PRESETS.items():
@@ -841,7 +841,21 @@ class RemixPanel(QWidget):
         self.cs_semis.setSuffix(" st extra pitch")
         self.cs_pitch_lbl = QLabel("")
         self.cs_pitch_lbl.setStyleSheet("color:#7b8494")
-        self.cs_glide = QCheckBox("Intro slows down from full speed")
+        self.cs_beat = QComboBox()
+        self.cs_beat.addItem("No new beat (just the slowed song)", "")
+        if self.sl_ok:
+            try:
+                by = {x[0]: x for x in studiolab.styles()}
+                for sid in ["switchup_808", "switchup_808_hard", "switchup_808_dj", "screwed_slab", "memphis_phonk",
+                            "ethereal_wave", "phonk", "trap", "dark_drill", "plugg"]:
+                    if sid in by:
+                        self.cs_beat.addItem(by[sid][1], sid)
+            except Exception as e:
+                print("Could not list genres:", e)
+        self.cs_beat.setToolTip("The 808 beat that takes over the song's drums & bass after the intro "
+                                "(written in the slowed song's key and chords)")
+        self.cs_rolls = QCheckBox("Rolled bars (the phrase's last beat in quarters, 8ths, 16ths)")
+        self.cs_glide = QCheckBox("Intro slows down from full speed (no new beat only)")
         self.cs_brake = QCheckBox("Brake at the end")
         g.addWidget(QLabel("Preset"), 0, 0)
         g.addWidget(self.cs_preset, 0, 1)
@@ -850,8 +864,11 @@ class RemixPanel(QWidget):
         g.addWidget(self.cs_rate, 1, 1)
         g.addWidget(self.cs_semis, 1, 3)
         g.addWidget(self.cs_pitch_lbl, 1, 4, 1, 2)
-        g.addWidget(self.cs_glide, 2, 1)
-        g.addWidget(self.cs_brake, 2, 3)
+        g.addWidget(QLabel("808 beat"), 2, 0)
+        g.addWidget(self.cs_beat, 2, 1)
+        g.addWidget(self.cs_rolls, 2, 2, 1, 2)
+        g.addWidget(self.cs_glide, 2, 4, 1, 2)
+        g.addWidget(self.cs_brake, 2, 6, 1, 2)
         self.cs_knobs = {}
         for i, (k, lab, tip) in enumerate(self.CS_KNOBS):
             sp = QSpinBox()
@@ -873,6 +890,8 @@ class RemixPanel(QWidget):
             self.cs_rate.setValue(int(round(p["rate"] * 100)))
             self.cs_semis.setValue(p["semis"])
             self.cs_glide.setChecked(p["glide"])
+            self.cs_rolls.setChecked(p.get("rolls", False))
+            self.cs_beat.setCurrentIndex(max(0, self.cs_beat.findData(p.get("beat", ""))))
             self.cs_brake.setChecked(p["brake"])
             for k, sp in self.cs_knobs.items():
                 sp.setValue(int(round(p[k] * 100)))
@@ -883,9 +902,9 @@ class RemixPanel(QWidget):
             import math
             m = self.cs_slow.currentData()
             self.cs_semis.setEnabled(m != "classic")
-            st = (12 * math.log2(self.cs_rate.value() / 100) if m != "modern" else 0) + \
+            st = (round(12 * math.log2(self.cs_rate.value() / 100)) if m != "modern" else 0) + \
                 (self.cs_semis.value() if m != "classic" else 0)
-            self.cs_pitch_lbl.setText(f"= {st:+.1f} semitones overall")
+            self.cs_pitch_lbl.setText(f"= {round(st):+d} semitones (kept in tune)")
 
         self.cs_preset.currentIndexChanged.connect(load)
         for w in (self.cs_slow, ):
@@ -898,7 +917,8 @@ class RemixPanel(QWidget):
 
     def _screw_settings(self):
         d = {"slow": self.cs_slow.currentData(), "rate": self.cs_rate.value() / 100, "semis": self.cs_semis.value(),
-             "glide": self.cs_glide.isChecked(), "brake": self.cs_brake.isChecked()}
+             "glide": self.cs_glide.isChecked(), "brake": self.cs_brake.isChecked(),
+             "beat": self.cs_beat.currentData() or "", "rolls": self.cs_rolls.isChecked()}
         d.update({k: sp.value() / 100 for k, sp in self.cs_knobs.items()})
         return d
 
