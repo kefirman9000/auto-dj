@@ -672,34 +672,56 @@ class RemixPanel(QWidget):
         h.addWidget(sw, 3)
         eb = QGroupBox("Edits from the original song")
         e = QGridLayout(eb)
-        self.ed_stutter = QCheckBox("Stutter into drops (the drop's first beat, faster and faster)")
-        self.ed_tape = QCheckBox("Tape stop into switch-ups")
-        self.ed_chops = QCheckBox("Hook chops on switch-ups (8ths, 16th rolls, octave-up)")
-        self.ed_callback = QCheckBox("Callbacks (the hook comes back at the switch-up and in the outro)")
-        for i, c in enumerate((self.ed_stutter, self.ed_tape, self.ed_chops, self.ed_callback)):
-            c.setChecked(True)
-            c.toggled.connect(self._refresh_plan)
-            e.addWidget(c, i, 0, 1, 2)
+        def combo(choices, cfg_key, default, tip):
+            c = QComboBox()
+            for v, lab in choices:
+                c.addItem(lab, v)
+            c.setCurrentIndex(max(0, c.findData(self.cfg.value(cfg_key, default))))
+            c.setToolTip(tip)
+            c.currentIndexChanged.connect(self._refresh_plan)
+            return c
+
+        self.ed_into_drop = combo(ed.INTO_DROP, "ed_into_drop", "stutter",
+                                  "The last beats before each drop: the drop's first beat repeated faster and faster, "
+                                  "the hook's first word rolled (vocal stutter), a stutter that climbs in pitch, or a gap")
+        self.ed_into_switch = combo(ed.INTO_SWITCH, "ed_into_switch", "tapestop", "How the song goes into a switch-up")
+        self.ed_into_return = combo(ed.INTO_RETURN, "ed_into_return", "rewind",
+                                    "How the song comes back from a switch-up to the main beat")
+        self.ed_chops = combo(ed.CHOP_CHOICES[1:] + ed.CHOP_CHOICES[:1], "ed_chops", "call",
+                              "The hook re-cut over switch-ups: chops (8ths, 16th rolls, octave-up), or call & response "
+                              "(2 bars of the real hook, then 2 bars of chops answering it)")
+        self.ed_tags = combo(ed.TAGS, "ed_tags", "off", "The hook's strongest word on the 1 of every 4 bars, with an echo")
+        self.ed_callback = QCheckBox("Callbacks: the hook comes back (switch-ups, screwed on later ones, "
+                                     "a reverse swell on the way back, an echo in the breakdown, washed out in the outro)")
+        self.ed_callback.setChecked(self.cfg.value("ed_callback", "true") in ("true", True))
+        self.ed_callback.toggled.connect(self._refresh_plan)
         self.ed_bars = QComboBox()
         for v, lab in ed.EDIT_DENSITY:
             self.ed_bars.addItem(lab, v)
         self.ed_bars.setCurrentIndex(1)
-        e.addWidget(QLabel("Bar-end edits in drops (stutters, reverses, gates)"), 4, 0)
-        e.addWidget(self.ed_bars, 4, 1)
         self.hook_bar = QSpinBox()
         self.hook_bar.setRange(-1, 999)
         self.hook_bar.setValue(-1)
-        self.hook_bar.setSpecialValueText("Auto (first drop)")
+        self.hook_bar.setSpecialValueText("Auto (most repeated phrase)")
         self.hook_bar.setPrefix("bar ")
-        self.hook_bar.setToolTip("Where the 2-bar hook for chops and callbacks is taken from (song bars, see Section plan)")
-        e.addWidget(QLabel("Hook from"), 5, 0)
-        e.addWidget(self.hook_bar, 5, 1)
+        self.hook_bar.setToolTip("Where the 2-bar hook for chops, callbacks, tags and vocal stutters is taken from "
+                                 "(song bars, see Section plan). Auto finds the phrase that comes back most often.")
+        for i, (lab, wd) in enumerate((("Into drops", self.ed_into_drop), ("Into switch-ups", self.ed_into_switch),
+                                       ("Back from switch-ups", self.ed_into_return),
+                                       ("Hook chops on switch-ups", self.ed_chops), ("Vocal tags", self.ed_tags))):
+            e.addWidget(QLabel(lab), i, 0)
+            e.addWidget(wd, i, 1)
+        e.addWidget(self.ed_callback, 5, 0, 1, 2)
+        e.addWidget(QLabel("Bar-end edits in drops (stutters, reverses, gates)"), 6, 0)
+        e.addWidget(self.ed_bars, 6, 1)
+        e.addWidget(QLabel("Hook from"), 7, 0)
+        e.addWidget(self.hook_bar, 7, 1)
         h.addWidget(eb, 3)
         for wd in (self.sw_style, self.sw_where):
             wd.currentIndexChanged.connect(self._refresh_plan)
         return w
 
-    PLAN_COLS = ["Section", "Beat", "Original", "Stutter in", "Tape stop in", "Hook chops", "Callback"]
+    PLAN_COLS = ["Section", "Beat", "Original", "Into", "Hook chops", "Callback", "Vocal tags"]
 
     def _plan_tab(self):
         w = QWidget()
@@ -748,7 +770,8 @@ class RemixPanel(QWidget):
 
     def _fill_plan(self, rows):
         self._plan_busy = True
-        self.plan_rows = [dict(r) for r in rows]
+        self.plan_rows = [ed.norm_row(r) for r in rows]
+        rows = self.plan_rows
         tb = self.plan_tbl
         tb.setRowCount(len(rows))
         from PySide6.QtWidgets import QTableWidgetItem
@@ -756,14 +779,16 @@ class RemixPanel(QWidget):
             it = QTableWidgetItem(("🔀 " if r["beat"] == "switch" else "") + ed.plan_text(r))
             it.setFlags(it.flags() & ~Qt.ItemIsEditable)
             tb.setItem(i, 0, it)
-            for col, key, choices in ((1, "beat", ed.BEAT_CHOICES), (2, "orig", ed.ORIG_CHOICES)):
+            for col, key, choices in ((1, "beat", ed.BEAT_CHOICES), (2, "orig", ed.ORIG_CHOICES),
+                                      (3, "into", ed.INTO_CHOICES), (4, "chops", ed.CHOP_CHOICES),
+                                      (5, "callback", ed.CALLBACK_CHOICES)):
                 cb = QComboBox()
                 for val, lab in choices:
                     cb.addItem(lab, val)
                 cb.setCurrentIndex(max(0, cb.findData(r[key])))
                 cb.currentIndexChanged.connect(lambda _x, i=i, key=key, cb=cb: self._plan_set(i, key, cb.currentData()))
                 tb.setCellWidget(i, col, cb)
-            for col, key in ((3, "stutter"), (4, "tapestop"), (5, "chops"), (6, "callback")):
+            for col, key in ((6, "tags"),):
                 holder = QWidget()
                 hl = QHBoxLayout(holder)
                 hl.setContentsMargins(0, 0, 0, 0)
@@ -1055,14 +1080,18 @@ class RemixPanel(QWidget):
             switch_style=self.sw_style.currentData() or "", switch_where=self.sw_where.currentData() or "off",
             switch_add=[g for g, c in self.sw_parts.items() if c.isChecked()],
             switch_kit=self.sw_kit.currentData() or "",
-            stutters=self.ed_stutter.isChecked(), tapestops=self.ed_tape.isChecked(),
-            chops=self.ed_chops.isChecked(), callbacks=self.ed_callback.isChecked(),
+            into_drop=self.ed_into_drop.currentData() or "none", into_switch=self.ed_into_switch.currentData() or "none",
+            into_return=self.ed_into_return.currentData() or "none", chops=self.ed_chops.currentData() or "off",
+            tags=self.ed_tags.currentData() or "off", callbacks=self.ed_callback.isChecked(),
             bar_edits=self.ed_bars.currentData() or "off", hook_bar=self.hook_bar.value())
         if with_plan and self.plan_edited and self.plan_rows and m in ("layer", "genre"):
             s.plan = [dict(r) for r in self.plan_rows]
         if save:
             for k, v in (("mode", m), ("style", s.style), ("seed", s.seed), ("cfg_kit", s.kit),
-                         ("cfg_sw_kit", s.switch_kit), ("sw_style", s.switch_style), ("sw_where", s.switch_where)):
+                         ("cfg_sw_kit", s.switch_kit), ("sw_style", s.switch_style), ("sw_where", s.switch_where),
+                         ("ed_into_drop", s.into_drop), ("ed_into_switch", s.into_switch),
+                         ("ed_into_return", s.into_return), ("ed_chops", s.chops), ("ed_tags", s.tags),
+                         ("ed_callback", "true" if s.callbacks else "false")):
                 self.cfg.setValue(k, v)
         return s
 

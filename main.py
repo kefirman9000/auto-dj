@@ -48,6 +48,9 @@ def remix_selftest(folder, out):
     runs = [("layer", RemixSettings(mode="layer", style="house", add=["drums", "bass"]), files[0], None),
             ("genre", RemixSettings(mode="genre", style="house", add=["drums", "bass"], keep=["music"],
                                     switch_style="trap", switch_where="last", bar_edits="some"), files[0], None),
+            ("switchup", RemixSettings(mode="layer", style="house", add=["drums"], switch_style="switchup_808",
+                                       switch_where="half", into_drop="vocal", into_switch="rewind",
+                                       into_return="rise", tags="drops"), files[0], None),
             ("mashup", RemixSettings(mode="mashup", style="house", add=[], a_keep=["music"],
                                      b_keep=["drums", "bass"]), files[0], files[1])]
     for name, s, a, b in runs:
@@ -62,6 +65,7 @@ def remix_selftest(folder, out):
         if s.switch_where != "off":
             assert any(n.startswith("switch-up:") for n in r["notes"]), f"{name}: no switch-up"
             assert any(n.startswith("edits:") for n in r["notes"]), f"{name}: no edits"
+            assert any(n.startswith("hook:") for n in r["notes"]), f"{name}: no hook found"
     from djautomix.mashmix import MashupMix, MashMixSettings
     mpath = f"{base}_mashmix.wav"
     r = MashupMix(progress=lambda f, m: print(f"  {f:4.2f} {m}", flush=True)).render(

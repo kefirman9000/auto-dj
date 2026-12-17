@@ -63,12 +63,16 @@ class RemixSettings:
     switch_where: str = "off"            # off | 2nd | last | alt | half
     switch_add: list = field(default_factory=lambda: ["drums", "bass"])
     switch_kit: str = ""
-    stutters: bool = True                # stutter into drops / switch-ups
-    tapestops: bool = True               # tape stop into switch-ups
-    chops: bool = True                   # hook chops on switch-ups
-    callbacks: bool = True               # hook replayed at the first switch-up and in the outro
+    stutters: bool = True                # 1.9: stutter into drops (False = into_drop "none")
+    tapestops: bool = True               # 1.9: tape stop into switch-ups (False = into_switch "none")
+    into_drop: str = "stutter"           # stutter | vocal | rise | gap | mix | none
+    into_switch: str = "tapestop"        # tapestop | rewind | vocal | stutter | gap | none
+    into_return: str = "rewind"          # back from a switch-up: rewind | vocal | stutter | rise | gap | none
+    chops: object = "call"               # hook chops on switch-ups: call (& response) | chops | off
+    callbacks: bool = True               # the hook comes back: switch-ups, the way back, a breakdown, the outro
+    tags: str = "off"                    # vocal tags: off | switch | drops
     bar_edits: str = "off"               # off | some | lots
-    hook_bar: int = -1                   # where the hook is taken from (-1 = the first drop)
+    hook_bar: int = -1                   # where the hook is taken from (-1 = found: the most repeated phrase)
     plan: list = None                    # section plan rows (see remix_edits.auto_plan); None = automatic
 
 
@@ -395,7 +399,7 @@ class RemixEngine:
         from . import remix_edits as ed
         rows = None
         if s.mode in ("layer", "genre"):
-            rows = [dict(r) for r in (s.plan or ed.auto_plan(base, s))]
+            rows = [ed.norm_row(r) for r in (s.plan or ed.auto_plan(base, s))]
         want_switch = bool(rows) and any(r["beat"] == "switch" for r in rows) and bool(s.switch_style) and bool(s.switch_add)
         # new parts first, while little else is in memory
         gen = self._gen(base, s, out_bpm, mult, 0.05, 0.45 if want_switch else 0.6) \
@@ -427,8 +431,7 @@ class RemixEngine:
         if s.mode == "layer":
             og = 10 ** (s.orig_db / 20)
             layers["original"] = place(stretch(xb, sp_base), 0.0) * og
-            need_split = rows and (any(r["orig"] in ("top", "vocals") for r in rows)
-                                   or any(r.get("chops") or r.get("callback") for r in rows))
+            need_split = rows and (any(r["orig"] in ("top", "vocals") for r in rows) or ed.uses_hook(rows))
             if need_split:
                 st = self._separate(xb, s.stems_engine, ["vocals", "music"], base["path"])
                 self.prog(0.72, "Stretching stems for the section plan")
@@ -553,49 +556,88 @@ class RemixEngine:
             lo, hi = split_bands(layers["original"], 150.0)
             layers["original"] = hi + lo * (1 - 0.85 * act[:, None]).astype(np.float32)
 
-        # hook chops & callbacks: the song's own hook, re-cut
+        # hook chops, callbacks, tags, vocal stutters: the song's own hook, re-cut
         edits_note = []
-        if rows and hook_src is not None and any(r.get("chops") or r.get("callback") for r in rows):
-            hb = int(s.hook_bar) if s.hook_bar is not None and s.hook_bar >= 0 else int(base.get("first_drop_bar") or 0)
-            a, b = int(out_t(hb) * SR), int(out_t(hb + 2) * SR)
-            hook = hook_src[a:b].copy()
+        beat = bar_sec / 4
+        hook_info = None
+        if rows and hook_src is not None and ed.uses_hook(rows):
+            alt = None
+            if s.hook_bar is not None and int(s.hook_bar) >= 0:
+                hb = int(s.hook_bar)
+            else:
+                try:
+                    self.prog(0.86, "Finding the hook")
+                    hb, reps, alt = ed.find_hooks(hook_src, rows, out_t, n_bars)
+                except Exception as e:
+                    self.log(f"hook finder: {e}")
+                    hb, reps = None, 0
+                if hb is None:
+                    hb = int(base.get("first_drop_bar") or 0)
+                    notes.append(f"hook: bars {hb}-{hb + 2} (first drop)")
+                else:
+                    notes.append(f"hook: bars {hb}-{hb + 2}" + (f", heard {reps + 1}x" if reps else "")
+                                 + (f"; 2nd line: bars {alt}-{alt + 2}" if alt is not None else ""))
+            hook_info = {"bar": hb, "alt": alt}
+
+            def cut(b_):
+                x = hook_src[int(out_t(b_) * SR):int(out_t(b_ + 2) * SR)].copy()
+                if len(x) and np.any(x):
+                    x *= 10 ** ((orig_ref - 3.0 - loud_db(x)) / 20)
+                return x
+
+            hook = cut(hb)
+            hook2 = cut(alt) if alt is not None else None
             if len(hook) and np.any(hook):
-                hook *= 10 ** ((orig_ref - 3.0 - loud_db(hook)) / 20)
+                # later switch-ups (after the first) use the second line, when there is one
+                sw_starts = [i for i, r in enumerate(rows) if r["beat"] == "switch"
+                             and (i == 0 or rows[i - 1]["beat"] != "switch")]
+                late = set()
+                for j in sw_starts[1:]:
+                    k = j
+                    while k < len(rows) and rows[k]["beat"] == "switch":
+                        late.add(k)
+                        k += 1
+                use2 = hook2 is not None and len(hook2) == len(hook) and np.any(hook2)
+                hooks_for = lambda i: hook2 if (use2 and i in late and rows[i].get("callback") != "screwed") else hook
                 rng = np.random.default_rng(int(s.seed) * 7 + 1)
-                ch = ed.chop_layer(n_out, hook, rows, out_t, bar_sec / 8, rng)
-                if ch is not None and np.any(ch):
-                    layers["chops"] = ch
-                    edits_note.append("hook chops")
-                cb = ed.callback_layer(n_out, hook, rows, out_t)
-                if cb is not None:
-                    # the original makes room for its own callback
-                    room = ed.mask(n_out, [(out_t(r["bar"]), out_t(r["bar"] + 2)) for r in rows if r.get("callback")])
+                ch, straight = ed.chop_layer(n_out, hook, rows, out_t, bar_sec / 8, rng, hooks_for)
+                cb, room = ed.callback_layer(n_out, hook, rows, out_t, beat, hooks_for)
+                room = room + straight
+                if room:
+                    # the original makes room for its own hook
+                    rm = ed.mask(n_out, room)
                     for k in ("original", "orig_top", "orig_vocals"):
                         if k in layers:
-                            layers[k] = layers[k] * (1 - room)[:, None]
+                            layers[k] = layers[k] * (1 - rm)[:, None]
+                if ch is not None:
+                    layers["chops"] = ch
+                    edits_note.append("hook chops" + (" (call & response)" if straight else ""))
+                if cb is not None:
                     layers["callbacks"] = cb
-                    edits_note.append("callbacks")
+                    kinds = sorted({str(r["callback"]) for r in rows if r.get("callback") not in (None, "off", False)})
+                    edits_note.append("callbacks (" + ", ".join(kinds) + ")")
+                tg = ed.tag_layer(n_out, ed.hook_word(hook, beat), rows, out_t, beat)
+                if tg is not None:
+                    layers["tags"] = tg * 0.85
+                    edits_note.append("vocal tags")
+                vs = [r for i, r in enumerate(rows) if i and r.get("into") == "vocal"]
+                if vs:
+                    w = ed.first_word(hook, beat)
+                    layers["vocal_stutters"] = sum(ed.vocal_stutter(n_out, w, out_t(r["bar"]), beat, 4) for r in vs)
+                    edits_note.append(f"{len(vs)} vocal stutters")
 
         # ---------------- mix
         self.prog(0.9, "Mixing")
         mix = sum(layers.values())
         if rows:
-            beat = bar_sec / 4
-            n_st = n_ts = 0
-            for i, r in enumerate(rows):
-                if i == 0:
-                    continue
-                t = out_t(r["bar"])
-                if r.get("tapestop"):
-                    ed.tape_stop(mix, t, beat * 2)
-                    n_ts += 1
-                elif r.get("stutter"):
-                    ed.stutter_into(mix, t, beat, 2)
-                    n_st += 1
+            n_tr = ed.apply_transitions(mix, rows, out_t, beat)
             n_be = ed.apply_bar_edits(mix, rows, out_t, beat, s.bar_edits, np.random.default_rng(int(s.seed)))
-            for c, label in ((n_st, "stutters"), (n_ts, "tape stops"), (n_be, "bar edits")):
-                if c:
-                    edits_note.append(f"{c} {label}")
+            labels = {"stutter": "stutters", "rise": "rising stutters", "tapestop": "tape stops", "rewind": "rewinds",
+                      "gap": "drop gaps"}
+            for k, c in n_tr.items():
+                edits_note.append(f"{c} {labels.get(k, k)}")
+            if n_be:
+                edits_note.append(f"{n_be} bar edits")
             if edits_note:
                 notes.append("edits: " + ", ".join(edits_note))
         if trim and not window:
@@ -637,7 +679,7 @@ class RemixEngine:
         return {"path": out_path, "duration": len(y) / SR, "bpm": out_bpm,
                 "key": base["key"], "progression": gen["harmony"]["roman"] if gen else "",
                 "notes": notes, "first_drop_sec": out_t(base.get("first_drop_bar") or 0) - t_off,
-                "window": list(window) if window else None,
+                "window": list(window) if window else None, "hook": hook_info,
                 "sections": [(out_t(x["start_bar"]) - t_off - (window[0] if window else 0),
                               out_t(x["end_bar"]) - t_off - (window[0] if window else 0), x["label"])
                              for x in base["sections"]]}
