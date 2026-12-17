@@ -664,8 +664,14 @@ class RemixEngine:
         self.prog(0.9, "Mixing")
         mix = sum(layers.values())
         if rows:
-            n_tr = ed.apply_transitions(mix, rows, out_t, beat)
-            n_be = ed.apply_bar_edits(mix, rows, out_t, beat, s.bar_edits, np.random.default_rng(int(s.seed)))
+            # edits cut on the song's real kick attacks (nearest within 35 ms of the grid), so stutters stay on beat
+            from .analysis import kick_onsets
+            from .screw import snapper
+            kk = kick_onsets(xb.mean(axis=1).astype(np.float32), SR)
+            snap = snapper(None if kk is None else np.asarray(kk) / sp_base, beat)
+            out_ts = lambda b: snap(out_t(b))
+            n_tr = ed.apply_transitions(mix, rows, out_ts, beat)
+            n_be = ed.apply_bar_edits(mix, rows, out_ts, beat, s.bar_edits, np.random.default_rng(int(s.seed)))
             labels = {"stutter": "stutters", "rise": "rising stutters", "tapestop": "tape stops", "rewind": "rewinds",
                       "gap": "drop gaps"}
             for k, c in n_tr.items():

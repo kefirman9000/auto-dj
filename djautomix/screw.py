@@ -80,6 +80,14 @@ def chop_plan(track, s):
     n = len(roles)
     plan = []
     last_kind = None
+    per = 60.0 / track["bpm"]
+    bt = list(track["bar_times"])
+
+    def bar_beat(b):
+        """Index (on the beat grid) of the first beat of bar b: chops line up with the bar, not with beat 0."""
+        t = bt[b] if b < len(bt) else bt[-1] + (b - len(bt) + 1) * 4 * per
+        return int(round((t - float(track["beat0"])) / per))
+
     for p in range(4, n - 1, 4):                      # phrase ends: bars 4, 8, 12...
         role = roles[p - 1]
         w = ROLE_CHOP.get(role, 0.5) * float(s.chop)
@@ -92,44 +100,66 @@ def chop_plan(track, s):
             if last_kind in kinds:
                 pr[kinds.index(last_kind)] *= 0.3       # don't repeat the same move twice in a row
             k = str(rng.choice(kinds, p=pr / pr.sum()))
-            plan.append((p * 4 - 1, k))
+            plan.append((bar_beat(p) - 1, k))
             last_kind = k
         # heavier sections also get a small chop in the middle of the phrase
         if w > 0.45 and rng.random() < (w - 0.45) * 1.4:
-            plan.append(((p - 2) * 4 - 1, str(rng.choice(["back1", "stutter"]))))
+            plan.append((bar_beat(p - 2) - 1, str(rng.choice(["back1", "stutter"]))))
     plan.sort()
     return plan
 
 
 # ------------------------------------------------------------------ 2. edit list
-def build_edits(track, plan, dur):
-    """Cut list of (src_t0, src_t1) in seconds of the original, the chops inserted as repeats.
-    Also -> beat map: for each original beat k, where it starts in the edited (unslowed) timeline."""
+def snapper(kicks, per, reach=0.035, pre=0.003):
+    """-> f(t): t moved onto the kick attack nearest to it (within `reach` s, a hair before the attack), so a
+    repeated slice starts right on the hit; t itself when no kick is that close."""
+    k = np.sort(np.asarray(kicks, float)) if kicks is not None and len(kicks) else None
+
+    def f(t):
+        if k is None:
+            return t
+        i = int(np.searchsorted(k, t))
+        best = None
+        for j in (i - 1, i):
+            if 0 <= j < len(k) and abs(k[j] - t) <= reach and (best is None or abs(k[j] - t) < abs(best - t)):
+                best = k[j]
+        return t if best is None else best - pre
+    return f
+
+
+def build_edits(track, plan, dur, kicks=None):
+    """Cut list of (src_t0, src_t1) in seconds of the original, the chops inserted as repeats. Every cut is on
+    a beat of the grid, moved onto the real kick attack where there is one (see snapper)."""
     per = 60.0 / track["bpm"]
     b0 = float(track["beat0"])
-    beat_t = lambda k: b0 + k * per
+    snap = snapper(kicks, per)
+    beat_t = lambda k: snap(b0 + k * per)
     segs = []
     cur = 0.0
     for k, kind in plan:
         t = beat_t(k + 1)                            # the chop happens at the end of beat k
-        if t <= cur + per or t >= dur - per:
+        if t <= cur + 4 * per or t >= dur - per:
             continue
+        # repeats are exactly 1 / 2 / 4 beats long, counted back from the (kick-snapped) cut: the song after the
+        # chop stays on the same grid however many chops there are
+        b1, b2, b4 = t - per, t - 2 * per, t - 4 * per
+        L1 = per
         segs.append((cur, t, "play"))
         if kind == "back1":
-            segs.append((t - per, t, "chop"))
+            segs.append((b1, t, "chop"))
         elif kind == "back2":
-            segs.append((t - 2 * per, t, "chop"))
+            segs.append((b2, t, "chop"))
         elif kind == "half":
-            segs.append((t - 2 * per, t, "chop"))
-            segs.append((t - per, t, "chop"))
-        elif kind == "stutter":                      # ch-ch: the last beat's first 8th, twice, then the beat
-            segs.append((t - per, t - per / 2, "chop"))
-            segs.append((t - per, t - per / 2, "chop"))
+            segs.append((b2, t, "chop"))
+            segs.append((b1, t, "chop"))
+        elif kind == "stutter":                      # ch-ch: the last beat's first 8th, twice (= one beat)
+            segs.append((b1, b1 + L1 / 2, "chop"))
+            segs.append((b1, b1 + L1 - L1 / 2, "chop"))
         elif kind == "bar":
-            segs.append((t - 4 * per, t, "chop"))
+            segs.append((b4, t, "chop"))
         elif kind == "stop":                         # the record stops for an 8th, then the beat again
-            segs.append((t - per, t - per / 2, "chop"))
-            segs.append((None, per / 2, "rest"))
+            segs.append((b1, b1 + L1 / 2, "chop"))
+            segs.append((None, L1 - L1 / 2, "rest"))
         cur = t
     segs.append((cur, dur, "play"))
     return segs
@@ -304,7 +334,11 @@ def render(track, x, s, log=print, progress=None):
     # 1-2: chops on the original's beat grid
     prog(0.1, "Chopping on the beat")
     plan = chop_plan(track, s) if s.chop > 0 else []
-    segs = build_edits(track, plan, dur)
+    kicks = None
+    if plan:
+        from .analysis import kick_onsets
+        kicks = kick_onsets(x.mean(axis=1).astype(np.float32), SR)
+    segs = build_edits(track, plan, dur, kicks)
     y = render_edits(x, segs)
     bars_src = list(track["bar_times"])
     bars_ed = map_times(segs, bars_src)
