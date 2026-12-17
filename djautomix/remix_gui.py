@@ -30,7 +30,7 @@ SWITCH_FIRST = ["switchup_808", "switchup_808_dj", "switchup_808_hard", "switchu
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".aiff", ".aif", ".opus", ".wma"}
 SECTION_COLORS = {"Intro": "#3b82f6", "Build": "#f59e0b", "Drop": "#ef4444", "Chorus": "#ef4444",
                   "Breakdown": "#10b981", "Verse": "#8b8f98", "Outro": "#6366f1"}
-DEFAULT_ADD = {"layer": ["drums", "pad"], "genre": ["drums", "bass", "chords", "pad"], "mashup": []}
+DEFAULT_ADD = {"layer": ["drums", "pad"], "genre": ["drums", "bass", "chords", "pad"], "mashup": [], "screw": []}
 
 
 def fmt(sec):
@@ -407,6 +407,8 @@ class RemixPanel(QWidget):
 
         self.mm_box = self._mashmix_panel()
         lay.addWidget(self.mm_box)
+        self.cs_box = self._screw_panel()
+        lay.addWidget(self.cs_box)
         self.row_w = QTabWidget()
         sound = QWidget()
         row = QHBoxLayout(sound)
@@ -811,6 +813,95 @@ class RemixPanel(QWidget):
         self.plan_edited = True
         self.plan_lbl.setText("✎ Your plan (↺ Auto plan to start over).")
 
+    CS_KNOBS = [("chop", "Chopping", "How often it backs it up on the beat (more in hooks / drops, none in the intro)"),
+                ("lowpass", "Low-pass", "How dark it gets (it closes further in breakdowns)"),
+                ("vinyl", "Vinyl", "Crackle, hiss, wow & flutter"),
+                ("reverb", "Reverb", "Space"),
+                ("saturation", "Tape", "Tape saturation: warmth and grit"),
+                ("sub", "Sub", "Low-end weight"),
+                ("echo", "Echo throws", "Echoes at the ends of phrases going into breakdowns / builds"),
+                ("width", "Width", "Stereo width (100 = as it is)")]
+
+    def _screw_panel(self):
+        from . import screw
+        box = QGroupBox("Chopped && Screwed: the song slowed down, chopped on the beat, with tape, vinyl and space")
+        g = QGridLayout(box)
+        self.cs_preset = QComboBox()
+        for k, p in screw.PRESETS.items():
+            self.cs_preset.addItem(p["label"], k)
+        self.cs_slow = QComboBox()
+        for k, lab in screw.SLOW_MODES:
+            self.cs_slow.addItem(lab, k)
+        self.cs_rate = QSpinBox()
+        self.cs_rate.setRange(50, 100)
+        self.cs_rate.setSuffix(" % speed")
+        self.cs_semis = QDoubleSpinBox()
+        self.cs_semis.setRange(-12, 12)
+        self.cs_semis.setSingleStep(0.5)
+        self.cs_semis.setSuffix(" st extra pitch")
+        self.cs_pitch_lbl = QLabel("")
+        self.cs_pitch_lbl.setStyleSheet("color:#7b8494")
+        self.cs_glide = QCheckBox("Intro slows down from full speed")
+        self.cs_brake = QCheckBox("Brake at the end")
+        g.addWidget(QLabel("Preset"), 0, 0)
+        g.addWidget(self.cs_preset, 0, 1)
+        g.addWidget(QLabel("Slowdown"), 0, 2)
+        g.addWidget(self.cs_slow, 0, 3)
+        g.addWidget(self.cs_rate, 1, 1)
+        g.addWidget(self.cs_semis, 1, 3)
+        g.addWidget(self.cs_pitch_lbl, 1, 4, 1, 2)
+        g.addWidget(self.cs_glide, 2, 1)
+        g.addWidget(self.cs_brake, 2, 3)
+        self.cs_knobs = {}
+        for i, (k, lab, tip) in enumerate(self.CS_KNOBS):
+            sp = QSpinBox()
+            sp.setRange(0, 200 if k == "width" else 100)
+            sp.setSuffix(" %")
+            sp.setToolTip(tip)
+            l_ = QLabel(lab)
+            l_.setToolTip(tip)
+            r, c = 3 + i // 4, (i % 4) * 2
+            g.addWidget(l_, r, c)
+            g.addWidget(sp, r, c + 1)
+            self.cs_knobs[k] = sp
+        self._cs_loading = False
+
+        def load(*_):
+            p = screw.PRESETS[self.cs_preset.currentData()]
+            self._cs_loading = True
+            self.cs_slow.setCurrentIndex(max(0, self.cs_slow.findData(p["slow"])))
+            self.cs_rate.setValue(int(round(p["rate"] * 100)))
+            self.cs_semis.setValue(p["semis"])
+            self.cs_glide.setChecked(p["glide"])
+            self.cs_brake.setChecked(p["brake"])
+            for k, sp in self.cs_knobs.items():
+                sp.setValue(int(round(p[k] * 100)))
+            self._cs_loading = False
+            pitch()
+
+        def pitch(*_):
+            import math
+            m = self.cs_slow.currentData()
+            self.cs_semis.setEnabled(m != "classic")
+            st = (12 * math.log2(self.cs_rate.value() / 100) if m != "modern" else 0) + \
+                (self.cs_semis.value() if m != "classic" else 0)
+            self.cs_pitch_lbl.setText(f"= {st:+.1f} semitones overall")
+
+        self.cs_preset.currentIndexChanged.connect(load)
+        for w in (self.cs_slow, ):
+            w.currentIndexChanged.connect(pitch)
+        self.cs_rate.valueChanged.connect(pitch)
+        self.cs_semis.valueChanged.connect(pitch)
+        self.cs_preset.setCurrentIndex(max(0, self.cs_preset.findData(self.cfg.value("cs_preset", "classic"))))
+        load()
+        return box
+
+    def _screw_settings(self):
+        d = {"slow": self.cs_slow.currentData(), "rate": self.cs_rate.value() / 100, "semis": self.cs_semis.value(),
+             "glide": self.cs_glide.isChecked(), "brake": self.cs_brake.isChecked()}
+        d.update({k: sp.value() / 100 for k, sp in self.cs_knobs.items()})
+        return d
+
     def _mashmix_panel(self):
         box = QGroupBox("Mashup mix: each song plays its drop, then the next song's vocals / music come in over its "
                         "drums && bass, and the next drop takes over")
@@ -944,13 +1035,19 @@ class RemixPanel(QWidget):
     def _mode_changed(self, *_):
         m = self.m()
         mm = m == "mashmix"
+        cs = m == "screw"
         self.mm_box.setVisible(mm)
-        self.row_w.setVisible(not mm)
+        self.cs_box.setVisible(cs)
+        self.row_w.setVisible(not mm and not cs)
         self.slot_a.setVisible(not mm)
         self.btn_preview.setText("⚡ Preview the first mashup" if mm else "⚡ Preview (40 s at the drop)")
         self.btn_render.setText("💾 Render mix…" if mm else "💾 Render remix…")
         if mm:
             self.slot_b.setVisible(False)
+            return
+        if cs:
+            self.slot_b.setVisible(False)
+            self.slot_a.title.setText("<b>Song</b>")
             return
         mash = m == "mashup"
         self.slot_a.title.setText("<b>Song A</b>" if mash else "<b>Song</b>")
@@ -1084,6 +1181,10 @@ class RemixPanel(QWidget):
             into_return=self.ed_into_return.currentData() or "none", chops=self.ed_chops.currentData() or "off",
             tags=self.ed_tags.currentData() or "off", callbacks=self.ed_callback.isChecked(),
             bar_edits=self.ed_bars.currentData() or "off", hook_bar=self.hook_bar.value())
+        if m == "screw":
+            s.screw = self._screw_settings()
+            if save:
+                self.cfg.setValue("cs_preset", self.cs_preset.currentData())
         if with_plan and self.plan_edited and self.plan_rows and m in ("layer", "genre"):
             s.plan = [dict(r) for r in self.plan_rows]
         if save:
@@ -1114,7 +1215,7 @@ class RemixPanel(QWidget):
             except ValueError as e:
                 QMessageBox.warning(self, "Remix", str(e))
                 return
-        if s.mode != "mashup" and not s.add and s.mode == "layer":
+        if not s.add and s.mode == "layer":
             QMessageBox.information(self, "Remix", "Tick at least one new part to add.")
             return
         window = None
@@ -1128,6 +1229,8 @@ class RemixPanel(QWidget):
             if b:
                 stem += " x " + os.path.splitext(os.path.basename(b))[0]
             name = f"{stem} ({s.style} remix).wav" if s.add else f"{stem} (mashup).wav"
+            if s.mode == "screw":
+                name = f"{stem} (chopped and screwed).wav"
             out, _ = QFileDialog.getSaveFileName(self, "Save remix", os.path.join(os.path.dirname(a), name),
                                                  "WAV (*.wav);;FLAC (*.flac);;MP3 (*.mp3)")
             if not out:

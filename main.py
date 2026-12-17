@@ -66,6 +66,16 @@ def remix_selftest(folder, out):
             assert any(n.startswith("switch-up:") for n in r["notes"]), f"{name}: no switch-up"
             assert any(n.startswith("edits:") for n in r["notes"]), f"{name}: no edits"
             assert any(n.startswith("hook:") for n in r["notes"]), f"{name}: no hook found"
+    from djautomix.screw import PRESETS
+    for pre in ("classic", "dreamy"):
+        path = f"{base}_screw_{pre}.wav"
+        r = eng.render(RemixSettings(mode="screw", screw={k: v for k, v in PRESETS[pre].items() if k != "label"}),
+                       files[0], None, path)
+        x, _ = sf.read(path)
+        rms = float(np.sqrt(np.mean(x ** 2)))
+        print("screw", pre, "->", r["notes"], f"{r['duration']:.1f}s rms {rms:.3f}", flush=True)
+        assert r["duration"] > 10 and rms > 0.01, f"screw {pre}: empty"
+        assert np.isfinite(x).all(), f"screw {pre}: NaN"
     from djautomix.mashmix import MashupMix, MashMixSettings
     mpath = f"{base}_mashmix.wav"
     r = MashupMix(progress=lambda f, m: print(f"  {f:4.2f} {m}", flush=True)).render(

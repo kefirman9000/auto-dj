@@ -22,9 +22,9 @@ from .analysis import analyze_cached
 from .dsp import SR, Limiter, split_bands
 from .renderer import _to_mp3, load_stereo
 
-MODES = ("layer", "genre", "mashup")
+MODES = ("layer", "genre", "mashup", "screw")
 MODE_LABELS = {"layer": "Layer new parts on the song", "genre": "Genre remix (rebuild the backing)",
-               "mashup": "Mashup (song A over song B)"}
+               "mashup": "Mashup (song A over song B)", "screw": "Chopped & Screwed"}
 
 ROLE_OF_LABEL = {"Intro": "intro", "Build": "build", "Drop": "drop", "Chorus": "drop",
                  "Breakdown": "break", "Verse": "verse", "Outro": "outro"}
@@ -75,6 +75,7 @@ class RemixSettings:
     bar_edits: str = "off"               # off | some | lots
     hook_bar: int = -1                   # where the hook is taken from (-1 = found: the most repeated phrase)
     plan: list = None                    # section plan rows (see remix_edits.auto_plan); None = automatic
+    screw: dict = None                   # chopped & screwed: screw.ScrewSettings fields (None = Classic preset)
 
 
 class Cancelled(Exception):
@@ -373,12 +374,44 @@ class RemixEngine:
                 self.log(f"stem cache not written: {e}")
         return st
 
+    def _render_screw(self, s, song, out_path, window):
+        from . import screw
+        t = self.analyze(song)
+        ss = screw.ScrewSettings(**(s.screw or {})) if not isinstance(s.screw, screw.ScrewSettings) else s.screw
+        ss.seed = int(s.seed)
+        self.prog(0.05, "Loading audio")
+        x = load_stereo(t["path"])
+        y, info = screw.render(t, x, ss, log=self.log, progress=lambda f, m: self.prog(0.05 + 0.85 * f, m))
+        if window == "drop":
+            window = (max(0.0, info["first_drop_sec"] - 8 * 240.0 / info["bpm"]), 40.0)
+        if window:
+            a = int(window[0] * SR)
+            y = y[a:a + int(window[1] * SR)]
+        lim = Limiter(ceiling_db=-1.0)
+        y = np.concatenate([lim.process(y), lim.flush()])[lim.latency:lim.latency + len(y)]
+        out_path = out_path or os.path.splitext(song)[0] + "_chopped_and_screwed.wav"
+        wav = out_path if not out_path.lower().endswith(".mp3") else out_path[:-4] + ".wav"
+        sf.write(wav, y, SR, subtype="PCM_16" if wav.lower().endswith(".wav") else None)
+        if out_path.lower().endswith(".mp3"):
+            _to_mp3(wav, out_path)
+            os.remove(wav)
+        self.prog(1.0, "Done")
+        bo = info["bar_out"]
+        w0 = window[0] if window else 0.0
+        secs = [(bo[min(x_["start_bar"], len(bo) - 1)] - w0, bo[min(x_["end_bar"], len(bo) - 1)] - w0, x_["label"])
+                for x_ in t["sections"]] if bo else []
+        return {"path": out_path, "duration": len(y) / SR, "bpm": info["bpm"], "key": t["key"], "progression": "",
+                "notes": info["notes"], "first_drop_sec": info["first_drop_sec"] - w0,
+                "window": list(window) if window else None, "hook": None, "sections": secs}
+
     def render(self, s, song, song_b=None, out_path=None, window=None):
         """song (and song_b for mashup): file paths. window: (start_sec, len_sec) of the output for a quick preview.
         Returns dict(path, duration, bpm, key, progression, notes)."""
         if s.mode == "mashup" and not song_b:
             raise ValueError("A mashup needs two songs (A on top, B underneath)")
         self.prog(0.0, "Analyzing")
+        if s.mode == "screw":
+            return self._render_screw(s, song, out_path, window)
         A = self.analyze(song)
         B = self.analyze(song_b) if s.mode == "mashup" else None
         base = B if B else A

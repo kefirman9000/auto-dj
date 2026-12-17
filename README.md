@@ -104,6 +104,7 @@ The **Remix** tab combines Auto DJ's analysis with [Studio Lab](https://github.c
   - **Vocal tags:** the hook's strongest word on the 1 of every 4 bars with an echo, on switch-ups or every drop.
   - **Bar-end edits** in the drops (stutters, reverses, gates).
   The original makes room (drops out) whenever its own hook plays straight over it.
+- **Chopped & Screwed** (mode): the song slowed down and chopped on its own beat, the way DJ Screw did it with two copies of the record. *Classic* slowdown lets the pitch follow the speed (75 % = -5 semitones) with an intro that glides down from full speed and a little wow & flutter; *Modern* time-stretches with its own pitch; *Hybrid* is classic plus extra pitch. Chops are whole-beat "back it up" repeats (1 beat, 2 beats, doubled, a whole bar), "ch-ch" stutters and stop-chops at phrase ends, more of them in hooks / drops, fewer in verses, none in the intro, so the beat never breaks. Then tape saturation, a low-pass that closes further in breakdowns, sub weight, vinyl crackle, echo throws into breakdowns, reverb, stereo width, and a brake at the end. Presets: Classic DJ Screw, Slowed + reverb, Aggressive chopping, Atmospheric / dreamy; every setting can be changed.
 - **Section plan:** every section of the song in a table. Per section, pick the beat (main genre / switch-up genre / none), how much of the original plays (all of it / without its drums & bass / vocals only / off), what leads into it (stutter, vocal stutter, rising stutter, tape stop, rewind, gap), its hook chops, its callback (hook / screwed / reverse swell / echo / washed) and vocal tags. It fills in from your settings; change any cell to make it yours.
 - **Drum kits:** pick any of Studio Lab's kits for the main beat and the switch-up (808, 909, phonk 808, real kits, re-played Amen / Think breaks, DnB kits...). Each new part has its own level.
 - **Idea # / 🎲:** different patterns and sounds, same key and chords. Each idea is cached, so re-rendering with other levels or keeps is quick.
@@ -136,6 +137,7 @@ djautomix/stems.py      stem separation (built-in DSP / Demucs AI)
 djautomix/editor.py     section, beat-grid and drop editor
 djautomix/remix.py      remix engine: layer / genre / mashup, section-aware arranging, groove lock
 djautomix/remix_gui.py  the Remix tab
+djautomix/screw.py       chopped & screwed: beat-synced chops, varispeed slowdown, tape / vinyl / space
 djautomix/remix_edits.py section plan, switch-ups, hook finder, stutters, rewinds, tape stops, chops, callbacks, tags
 djautomix/mashmix.py    mashup mix: a DJ mix where every transition is a mashup
 djautomix/chords.py     per-bar chords + looping progression (and key check) of a song
