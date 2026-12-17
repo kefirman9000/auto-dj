@@ -108,6 +108,16 @@ def styles():
     return out
 
 
+def kits():
+    """[(id, group, label)] of Studio Lab's drum kits (machines, real kits, re-played breaks, DnB kits)."""
+    _ensure_path()
+    try:
+        from sgcore.drumkits import KIT_MENU
+    except Exception:
+        return []
+    return [(k[0], k[1], k[2]) for k in KIT_MENU if not k[0].endswith("_classic")]
+
+
 def style_bpm(style):
     _ensure_path()
     from sgcore import styles as S
@@ -121,7 +131,7 @@ def cache_dir():
     return d
 
 
-def _options(style, seed, bpm, key_pc, mode, prog, groups, chord_speed=None):
+def _options(style, seed, bpm, key_pc, mode, prog, groups, chord_speed=None, kit=None):
     from sgcore.compose import Options
     keep = {l for g in groups for l in GROUPS.get(g, ())}
     muted = [l for l in ALL_LAYERS if l not in keep]
@@ -132,6 +142,8 @@ def _options(style, seed, bpm, key_pc, mode, prog, groups, chord_speed=None):
         kw["progression"] = "-".join(str(d + 1) for d in prog)
     if chord_speed:
         kw["chord_speed"] = chord_speed
+    if kit:
+        kw["kit"] = kit
     return Options(**kw)
 
 
@@ -144,7 +156,7 @@ def _fit_prog(prog, cb):
 
 
 def generate_parts(style, bpm, key_pc, mode, prog=None, seed=1, groups=("drums", "bass", "chords"),
-                   log=print, progress=None, cancel=None):
+                   log=print, progress=None, cancel=None, kit=None):
     """Compose + render the chosen groups with Studio Lab.
 
     prog: scale degrees (0 = i/I), one per bar, looping. Returns dict:
@@ -153,7 +165,7 @@ def generate_parts(style, bpm, key_pc, mode, prog=None, seed=1, groups=("drums",
     if not available():
         raise RuntimeError(_err or "Studio Lab not available")
     groups = tuple(sorted(set(groups)))
-    sig = json.dumps([style, int(seed), int(round(bpm)), key_pc, mode, list(prog or []), groups, 4])
+    sig = json.dumps([style, int(seed), int(round(bpm)), key_pc, mode, list(prog or []), groups, 4] + ([kit] if kit else []))
     h = hashlib.sha1(sig.encode()).hexdigest()[:16]
     cdir = os.path.join(cache_dir(), h)
     meta_path = os.path.join(cdir, "meta.json")
@@ -173,19 +185,19 @@ def generate_parts(style, bpm, key_pc, mode, prog=None, seed=1, groups=("drums",
 
     sgdsp.seed_rng(int(seed))
     # the progression has to change chords exactly where the song does
-    opts = _options(style, seed, bpm, key_pc, mode, prog, groups)
+    opts = _options(style, seed, bpm, key_pc, mode, prog, groups, kit=kit)
     song = compose(opts)
     cb = int(song["st"].get("chord_bars", 1) or 1)
     if prog and cb > 1:
         changes_every_bar = any(a != b for a, b in zip(prog, prog[1:] + prog[:1]))
         if changes_every_bar:
-            opts = _options(style, seed, bpm, key_pc, mode, prog, groups, chord_speed="fast")
+            opts = _options(style, seed, bpm, key_pc, mode, prog, groups, chord_speed="fast", kit=kit)
             song = compose(opts)
             cb = int(song["st"].get("chord_bars", 1) or 1)
         if cb > 1:
             p2, _ = _fit_prog(prog, cb)
             opts = _options(style, seed, bpm, key_pc, mode, p2, groups,
-                            chord_speed="fast" if changes_every_bar else None)
+                            chord_speed="fast" if changes_every_bar else None, kit=kit)
             song = compose(opts)
             cb = int(song["st"].get("chord_bars", 1) or 1)
     prog_bars = max(1, len(prog or [0]) if cb <= 1 else len(_fit_prog(prog, cb)[0]) * cb)
@@ -232,7 +244,7 @@ def generate_parts(style, bpm, key_pc, mode, prog=None, seed=1, groups=("drums",
     meta = dict(bpm=float(song["bpm"]), groups=sorted(stems), prog_bars=int(prog_bars),
                 sections=[{"name": s["name"], "bar": int(s["bar"]), "bars": int(s["bars"])} for s in song["sections"]],
                 total_bars=int(song["total_bars"]),
-                info=dict(style=style, key=f"{KEY_NAMES[key_pc]} {mode}", seed=int(seed), chord_bars=cb))
+                info=dict(style=style, key=f"{KEY_NAMES[key_pc]} {mode}", seed=int(seed), chord_bars=cb, kit=kit or ""))
     for g, x in stems.items():
         sf.write(os.path.join(cdir, g + ".wav"), x, SR, subtype="FLOAT")
     with open(meta_path, "w") as f:

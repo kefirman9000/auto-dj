@@ -46,7 +46,8 @@ def remix_selftest(folder, out):
     eng = RemixEngine(progress=lambda f, m: print(f"  {f:4.2f} {m}", flush=True))
     base = os.path.splitext(out)[0]
     runs = [("layer", RemixSettings(mode="layer", style="house", add=["drums", "bass"]), files[0], None),
-            ("genre", RemixSettings(mode="genre", style="house", add=["drums", "bass"], keep=["music"]), files[0], None),
+            ("genre", RemixSettings(mode="genre", style="house", add=["drums", "bass"], keep=["music"],
+                                    switch_style="trap", switch_where="last", bar_edits="some"), files[0], None),
             ("mashup", RemixSettings(mode="mashup", style="house", add=[], a_keep=["music"],
                                      b_keep=["drums", "bass"]), files[0], files[1])]
     for name, s, a, b in runs:
@@ -58,6 +59,9 @@ def remix_selftest(folder, out):
         assert r["duration"] > 10 and rms > 0.01, f"{name}: empty remix"
         if s.add:
             assert any(n.startswith("new:") for n in r["notes"]), f"{name}: no new parts"
+        if s.switch_where != "off":
+            assert any(n.startswith("switch-up:") for n in r["notes"]), f"{name}: no switch-up"
+            assert any(n.startswith("edits:") for n in r["notes"]), f"{name}: no edits"
     from djautomix.mashmix import MashupMix, MashMixSettings
     mpath = f"{base}_mashmix.wav"
     r = MashupMix(progress=lambda f, m: print(f"  {f:4.2f} {m}", flush=True)).render(

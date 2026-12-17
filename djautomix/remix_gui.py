@@ -11,7 +11,8 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QComboBox, QCheckBox, QSpinBox,
     QDoubleSpinBox, QGroupBox, QLineEdit, QFileDialog, QMessageBox, QProgressBar, QFrame, QCompleter,
-    QSizePolicy, QToolButton, QListWidget, QListWidgetItem, QAbstractItemView,
+    QSizePolicy, QToolButton, QListWidget, QListWidgetItem, QAbstractItemView, QTabWidget, QTableWidget,
+    QHeaderView,
 )
 
 from . import studiolab, stems as stem_mod, chords
@@ -19,6 +20,12 @@ from .analysis import analyze_cached
 from .dsp import SR
 from .remix import RemixEngine, RemixSettings, Cancelled, MODE_LABELS, plan_tempo
 from .mashmix import MashupMix, MashMixSettings
+from . import remix_edits as ed
+
+SWITCH_FIRST = ["switchup_808", "switchup_808_dj", "switchup_808_hard", "switchup_mallets", "switch_trap",
+                "bass_warp_trap", "bass_warp_fast", "trap", "hard_trap", "cinematic_trap", "phonk", "house_phonk",
+                "brazilian_phonk", "rally_phonk", "rage", "plugg", "uk_drill", "dark_drill", "jersey_club",
+                "ethereal_wave", "latin_trap", "switchup_deathcore"]
 
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".aiff", ".aif", ".opus", ".wma"}
 SECTION_COLORS = {"Intro": "#3b82f6", "Build": "#f59e0b", "Drop": "#ef4444", "Chorus": "#ef4444",
@@ -400,10 +407,14 @@ class RemixPanel(QWidget):
 
         self.mm_box = self._mashmix_panel()
         lay.addWidget(self.mm_box)
-        self.row_w = QWidget()
-        row = QHBoxLayout(self.row_w)
-        row.setContentsMargins(0, 0, 0, 0)
+        self.row_w = QTabWidget()
+        sound = QWidget()
+        row = QHBoxLayout(sound)
+        row.setContentsMargins(0, 6, 0, 0)
+        self.row_w.addTab(sound, "Sound")
         lay.addWidget(self.row_w)
+        self.plan_edited = False
+        self._plan_busy = False
 
         # ---- new parts
         gen = QGroupBox("New parts (Studio Lab)")
@@ -442,6 +453,7 @@ class RemixPanel(QWidget):
         pl.setContentsMargins(0, 0, 0, 0)
         for k, (g, lab) in enumerate(studiolab.GROUP_LABELS.items()):
             cb = QCheckBox(lab)
+            cb.toggled.connect(self._refresh_plan)
             self.parts[g] = cb
             pl.addWidget(cb, k // 4, k % 4)
         gl.addWidget(QLabel("Add"), 2, 0, Qt.AlignTop)
@@ -452,6 +464,9 @@ class RemixPanel(QWidget):
                              "Leave empty to use the chords found in the song.")
         gl.addWidget(QLabel("Chords"), 3, 0)
         gl.addWidget(self.prog, 3, 1, 1, 3)
+        self.kit = self._kit_combo("cfg_kit")
+        gl.addWidget(QLabel("Drum kit"), 4, 0)
+        gl.addWidget(self.kit, 4, 1, 1, 3)
         gen.setEnabled(self.sl_ok)
         row.addWidget(gen, 3)
 
@@ -539,7 +554,25 @@ class RemixPanel(QWidget):
         ml.addWidget(self.orig_db, 3, 1)
         self.export_stems = QCheckBox("Also save every layer (for a DAW)")
         ml.addWidget(self.export_stems, 4, 0, 1, 3)
+        lw = QWidget()
+        ll = QGridLayout(lw)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.part_db = {}
+        for i, (g, lab) in enumerate(studiolab.GROUP_LABELS.items()):
+            sp = QDoubleSpinBox()
+            sp.setRange(-24, 12)
+            sp.setSingleStep(1.0)
+            sp.setDecimals(0)
+            sp.setSuffix(" dB")
+            sp.setToolTip(f"Level of the new {lab.lower()} (main genre and switch-up)")
+            self.part_db[g] = sp
+            ll.addWidget(QLabel(lab), i // 2, (i % 2) * 2)
+            ll.addWidget(sp, i // 2, (i % 2) * 2 + 1)
+        ml.addWidget(QLabel("<span style='color:#7b8494'>Each new part</span>"), 5, 0, 1, 3)
+        ml.addWidget(lw, 6, 0, 1, 3)
         row.addWidget(mixb, 2)
+        self.row_w.addTab(self._edits_tab(), "Switch-ups && edits")
+        self.row_w.addTab(self._plan_tab(), "Section plan")
 
         # ---- result
         self.bar = SectionBar()
@@ -576,6 +609,182 @@ class RemixPanel(QWidget):
         bot.addWidget(self.btn_cancel)
         bot.addWidget(self.btn_render)
         lay.addLayout(bot)
+
+    def _kit_combo(self, key):
+        cb = QComboBox()
+        cb.addItem("Genre's own kit", "")
+        if self.sl_ok:
+            try:
+                for kid, grp, lab in studiolab.kits():
+                    cb.addItem(f"{grp}: {lab}", kid)
+            except Exception as e:
+                print("Could not list kits:", e)
+        cb.setCurrentIndex(max(0, cb.findData(self.cfg.value(key, ""))))
+        return cb
+
+    def _edits_tab(self):
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 6, 0, 0)
+        sw = QGroupBox("Switch-up: a section flips to another genre")
+        g = QGridLayout(sw)
+        self.sw_style = QComboBox()
+        self.sw_style.setEditable(True)
+        self.sw_style.setInsertPolicy(QComboBox.NoInsert)
+        if self.sl_ok:
+            try:
+                allst = studiolab.styles()
+                by = {x[0]: x for x in allst}
+                for sid in SWITCH_FIRST:
+                    if sid in by:
+                        _, name, _, (lo, hi) = by[sid]
+                        self.sw_style.addItem(f"{name}  ·  {lo}-{hi} BPM", sid)
+                self.sw_style.insertSeparator(self.sw_style.count())
+                for sid, name, _, (lo, hi) in allst:
+                    if sid not in SWITCH_FIRST:
+                        self.sw_style.addItem(f"{name}  ·  {lo}-{hi} BPM", sid)
+            except Exception as e:
+                print("Could not list genres:", e)
+        comp = self.sw_style.completer()
+        comp.setFilterMode(Qt.MatchContains)
+        comp.setCompletionMode(QCompleter.PopupCompletion)
+        self.sw_style.setCurrentIndex(max(0, self.sw_style.findData(self.cfg.value("sw_style", "switchup_808"))))
+        self.sw_where = QComboBox()
+        for v, lab in ed.SWITCH_WHERE:
+            self.sw_where.addItem(lab, v)
+        self.sw_where.setCurrentIndex(max(0, self.sw_where.findData(self.cfg.value("sw_where", "2nd"))))
+        self.sw_kit = self._kit_combo("cfg_sw_kit")
+        self.sw_parts = {}
+        pw = QWidget()
+        pl = QGridLayout(pw)
+        pl.setContentsMargins(0, 0, 0, 0)
+        for k, (grp, lab) in enumerate(studiolab.GROUP_LABELS.items()):
+            c = QCheckBox(lab)
+            c.setChecked(grp in ("drums", "bass"))
+            c.toggled.connect(self._refresh_plan)
+            self.sw_parts[grp] = c
+            pl.addWidget(c, k // 4, k % 4)
+        for i, (lab, wd) in enumerate((("Genre", self.sw_style), ("Where", self.sw_where), ("Drum kit", self.sw_kit))):
+            g.addWidget(QLabel(lab), i, 0)
+            g.addWidget(wd, i, 1)
+        g.addWidget(QLabel("Parts"), 3, 0, Qt.AlignTop)
+        g.addWidget(pw, 3, 1)
+        h.addWidget(sw, 3)
+        eb = QGroupBox("Edits from the original song")
+        e = QGridLayout(eb)
+        self.ed_stutter = QCheckBox("Stutter into drops (the drop's first beat, faster and faster)")
+        self.ed_tape = QCheckBox("Tape stop into switch-ups")
+        self.ed_chops = QCheckBox("Hook chops on switch-ups (8ths, 16th rolls, octave-up)")
+        self.ed_callback = QCheckBox("Callbacks (the hook comes back at the switch-up and in the outro)")
+        for i, c in enumerate((self.ed_stutter, self.ed_tape, self.ed_chops, self.ed_callback)):
+            c.setChecked(True)
+            c.toggled.connect(self._refresh_plan)
+            e.addWidget(c, i, 0, 1, 2)
+        self.ed_bars = QComboBox()
+        for v, lab in ed.EDIT_DENSITY:
+            self.ed_bars.addItem(lab, v)
+        self.ed_bars.setCurrentIndex(1)
+        e.addWidget(QLabel("Bar-end edits in drops (stutters, reverses, gates)"), 4, 0)
+        e.addWidget(self.ed_bars, 4, 1)
+        self.hook_bar = QSpinBox()
+        self.hook_bar.setRange(-1, 999)
+        self.hook_bar.setValue(-1)
+        self.hook_bar.setSpecialValueText("Auto (first drop)")
+        self.hook_bar.setPrefix("bar ")
+        self.hook_bar.setToolTip("Where the 2-bar hook for chops and callbacks is taken from (song bars, see Section plan)")
+        e.addWidget(QLabel("Hook from"), 5, 0)
+        e.addWidget(self.hook_bar, 5, 1)
+        h.addWidget(eb, 3)
+        for wd in (self.sw_style, self.sw_where):
+            wd.currentIndexChanged.connect(self._refresh_plan)
+        return w
+
+    PLAN_COLS = ["Section", "Beat", "Original", "Stutter in", "Tape stop in", "Hook chops", "Callback"]
+
+    def _plan_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 6, 0, 0)
+        top = QHBoxLayout()
+        self.plan_lbl = QLabel("Drop a song to see its sections.")
+        self.plan_lbl.setStyleSheet("color:#9aa4b2")
+        b = QPushButton("↺ Auto plan")
+        b.setToolTip("Rebuild the plan from the Switch-ups & edits settings (drops your changes here)")
+        b.clicked.connect(lambda: (setattr(self, "plan_edited", False), self._refresh_plan()))
+        top.addWidget(self.plan_lbl, 1)
+        top.addWidget(b)
+        v.addLayout(top)
+        self.plan_tbl = QTableWidget(0, len(self.PLAN_COLS))
+        self.plan_tbl.setHorizontalHeaderLabels(self.PLAN_COLS)
+        self.plan_tbl.verticalHeader().setVisible(False)
+        self.plan_tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for c in range(1, len(self.PLAN_COLS)):
+            self.plan_tbl.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        self.plan_tbl.setMinimumHeight(260)
+        v.addWidget(self.plan_tbl)
+        self.plan_rows = []
+        return w
+
+    def _plan_track(self):
+        if self.m() not in ("layer", "genre"):
+            return None
+        return self.slot_a.track
+
+    def _refresh_plan(self, *_):
+        if not hasattr(self, "plan_tbl"):
+            return
+        t = self._plan_track()
+        if t is None:
+            self.plan_tbl.setRowCount(0)
+            self.plan_rows = []
+            self.plan_lbl.setText("Drop a song (Layer or Genre remix mode) to see its sections."
+                                  if self.m() not in ("layer", "genre") else "Drop a song to see its sections.")
+            return
+        if self.plan_edited and self.plan_rows:
+            return
+        rows = ed.auto_plan(t, self.settings(save=False, with_plan=False))
+        self._fill_plan(rows)
+        self.plan_lbl.setText("Automatic plan from your settings - change any cell to make it yours.")
+
+    def _fill_plan(self, rows):
+        self._plan_busy = True
+        self.plan_rows = [dict(r) for r in rows]
+        tb = self.plan_tbl
+        tb.setRowCount(len(rows))
+        from PySide6.QtWidgets import QTableWidgetItem
+        for i, r in enumerate(rows):
+            it = QTableWidgetItem(("🔀 " if r["beat"] == "switch" else "") + ed.plan_text(r))
+            it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+            tb.setItem(i, 0, it)
+            for col, key, choices in ((1, "beat", ed.BEAT_CHOICES), (2, "orig", ed.ORIG_CHOICES)):
+                cb = QComboBox()
+                for val, lab in choices:
+                    cb.addItem(lab, val)
+                cb.setCurrentIndex(max(0, cb.findData(r[key])))
+                cb.currentIndexChanged.connect(lambda _x, i=i, key=key, cb=cb: self._plan_set(i, key, cb.currentData()))
+                tb.setCellWidget(i, col, cb)
+            for col, key in ((3, "stutter"), (4, "tapestop"), (5, "chops"), (6, "callback")):
+                holder = QWidget()
+                hl = QHBoxLayout(holder)
+                hl.setContentsMargins(0, 0, 0, 0)
+                hl.setAlignment(Qt.AlignCenter)
+                c = QCheckBox()
+                c.setChecked(bool(r[key]))
+                c.toggled.connect(lambda v, i=i, key=key: self._plan_set(i, key, bool(v)))
+                hl.addWidget(c)
+                tb.setCellWidget(i, col, holder)
+        self._plan_busy = False
+
+    def _plan_set(self, i, key, val):
+        if self._plan_busy or i >= len(self.plan_rows):
+            return
+        self.plan_rows[i][key] = val
+        if key == "beat":
+            it = self.plan_tbl.item(i, 0)
+            if it:
+                it.setText(("🔀 " if val == "switch" else "") + ed.plan_text(self.plan_rows[i]))
+        self.plan_edited = True
+        self.plan_lbl.setText("✎ Your plan (↺ Auto plan to start over).")
 
     def _mashmix_panel(self):
         box = QGroupBox("Mashup mix: each song plays its drop, then the next song's vocals / music come in over its "
@@ -737,6 +946,12 @@ class RemixPanel(QWidget):
             cb.setChecked(g in DEFAULT_ADD[m])
         self.tempo.setEnabled(m != "layer")
         self.bpm.setEnabled(m != "layer" and self.tempo.currentData() == "custom")
+        for i in (1, 2):
+            self.row_w.setTabEnabled(i, m in ("layer", "genre"))
+        if m not in ("layer", "genre") and self.row_w.currentIndex() > 0:
+            self.row_w.setCurrentIndex(0)
+        self.plan_edited = False
+        self._refresh_plan()
         self._update_tempo_note()
 
     def _analyze(self, path, slot):
@@ -759,6 +974,9 @@ class RemixPanel(QWidget):
             if slot is (self.slot_b if self.m() == "mashup" else self.slot_a):
                 self.prog.setPlaceholderText(f"detected: {(t.get('_chords') or {}).get('roman', '?')}  (type to change)")
             self.status.setText("Ready.")
+            if slot is self.slot_a:
+                self.plan_edited = False
+                self._refresh_plan()
         self._update_tempo_note()
 
     def handle_drop(self, paths):
@@ -819,7 +1037,7 @@ class RemixPanel(QWidget):
             txt += " · big tempo change: vocals may sound stretched"
         self.tempo_note.setText(txt)
 
-    def settings(self):
+    def settings(self, save=True, with_plan=True):
         m = self.m()
         s = RemixSettings(
             mode=m, style=self.style.currentData() or "house", seed=self.seed.value(),
@@ -831,10 +1049,21 @@ class RemixPanel(QWidget):
             a_keep=[k for k, cb in self.keep.items() if cb.isChecked()],
             b_keep=[k for k, cb in self.b_keep.items() if cb.isChecked()],
             offset_bars=self.offset.value(), key_match=self.key_match.isChecked(), trim_to_a=self.trim_a.isChecked(),
-            export_stems=self.export_stems.isChecked())
-        self.cfg.setValue("mode", m)
-        self.cfg.setValue("style", s.style)
-        self.cfg.setValue("seed", s.seed)
+            export_stems=self.export_stems.isChecked(),
+            kit=self.kit.currentData() or "",
+            levels={g: sp.value() for g, sp in self.part_db.items() if sp.value()},
+            switch_style=self.sw_style.currentData() or "", switch_where=self.sw_where.currentData() or "off",
+            switch_add=[g for g, c in self.sw_parts.items() if c.isChecked()],
+            switch_kit=self.sw_kit.currentData() or "",
+            stutters=self.ed_stutter.isChecked(), tapestops=self.ed_tape.isChecked(),
+            chops=self.ed_chops.isChecked(), callbacks=self.ed_callback.isChecked(),
+            bar_edits=self.ed_bars.currentData() or "off", hook_bar=self.hook_bar.value())
+        if with_plan and self.plan_edited and self.plan_rows and m in ("layer", "genre"):
+            s.plan = [dict(r) for r in self.plan_rows]
+        if save:
+            for k, v in (("mode", m), ("style", s.style), ("seed", s.seed), ("cfg_kit", s.kit),
+                         ("cfg_sw_kit", s.switch_kit), ("sw_style", s.switch_style), ("sw_where", s.switch_where)):
+                self.cfg.setValue(k, v)
         return s
 
     def start(self, preview):

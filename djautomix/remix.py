@@ -56,6 +56,20 @@ class RemixSettings:
     key_match: bool = True
     trim_to_a: bool = True               # mashup: start 16 bars before song A comes in, end 8 bars after it ends
     export_stems: bool = False           # also write every layer of the remix (for a DAW)
+    kit: str = ""                        # Studio Lab drum kit id ("" = the genre's own)
+    levels: dict = field(default_factory=dict)   # per new part trim, dB: {"drums": -2, "bass": 1, ...}
+    # switch-ups & edits (layer / genre)
+    switch_style: str = "switchup_808"   # the genre a switch-up flips to
+    switch_where: str = "off"            # off | 2nd | last | alt | half
+    switch_add: list = field(default_factory=lambda: ["drums", "bass"])
+    switch_kit: str = ""
+    stutters: bool = True                # stutter into drops / switch-ups
+    tapestops: bool = True               # tape stop into switch-ups
+    chops: bool = True                   # hook chops on switch-ups
+    callbacks: bool = True               # hook replayed at the first switch-up and in the outro
+    bar_edits: str = "off"               # off | some | lots
+    hook_bar: int = -1                   # where the hook is taken from (-1 = the first drop)
+    plan: list = None                    # section plan rows (see remix_edits.auto_plan); None = automatic
 
 
 class Cancelled(Exception):
@@ -300,9 +314,12 @@ class RemixEngine:
             track["_chords"] = chords.detect(track)
         return track["_chords"]
 
-    def _gen(self, track, s, out_bpm, mult, f0=0.2, f1=0.7):
+    def _gen(self, track, s, out_bpm, mult, f0=0.2, f1=0.7, style=None, add=None, kit=None):
         """Studio Lab parts for `track`'s key and harmony, stretched to the output tempo."""
-        if not s.add:
+        style = style or s.style
+        add = list(s.add if add is None else add)
+        kit = s.kit if kit is None else kit
+        if not add:
             return None
         h = self.harmony(track, s)
         prog = list(h["prog"])
@@ -311,11 +328,11 @@ class RemixEngine:
         elif mult == 0.5 and len(prog) > 1:
             prog = prog[::2]
         gen_bpm = int(round(out_bpm * mult))
-        self.prog(f0, f"Writing {', '.join(s.add)} with Studio Lab ({s.style}, {gen_bpm} BPM, {h.get('key', track['key'])}, {h['roman']})")
+        self.prog(f0, f"Writing {', '.join(add)} with Studio Lab ({style}, {gen_bpm} BPM, {h.get('key', track['key'])}, {h['roman']})")
         gen = studiolab.generate_parts(
-            s.style, gen_bpm, h.get("pc", track["pc"]), h.get("mode", track["mode"]), prog, s.seed, tuple(s.add),
+            style, gen_bpm, h.get("pc", track["pc"]), h.get("mode", track["mode"]), prog, s.seed, tuple(add),
             log=self.log, progress=lambda p: self.prog(f0 + (f1 - f0) * 0.9 * p, "Rendering new parts..."),
-            cancel=self._cancel)
+            cancel=self._cancel, kit=kit or None)
         speed = (out_bpm * mult) / gen["bpm"]
         if abs(speed - 1) > 1e-4:
             self.prog(f1 - 0.03, "Locking new parts to the song's tempo")
@@ -374,8 +391,21 @@ class RemixEngine:
         if abs(sp_base - 1) > 1e-3:
             notes.append(f"tempo {base['bpm']:.1f} -> {out_bpm:.1f} BPM")
 
+        # section plan (layer / genre): which beat and how much of the original plays where, and the edits
+        from . import remix_edits as ed
+        rows = None
+        if s.mode in ("layer", "genre"):
+            rows = [dict(r) for r in (s.plan or ed.auto_plan(base, s))]
+        want_switch = bool(rows) and any(r["beat"] == "switch" for r in rows) and bool(s.switch_style) and bool(s.switch_add)
         # new parts first, while little else is in memory
-        gen = self._gen(base, s, out_bpm, mult, 0.05, 0.6)
+        gen = self._gen(base, s, out_bpm, mult, 0.05, 0.45 if want_switch else 0.6) \
+            if (not rows or any(r["beat"] == "main" for r in rows)) else None
+        gen2, mult2 = None, 1.0
+        if want_switch:
+            lo2, hi2 = studiolab.style_bpm(s.switch_style)
+            mult2 = _best_mult(out_bpm, lo2, hi2)
+            gen2 = self._gen(base, s, out_bpm, mult2, 0.45, 0.6, style=s.switch_style, add=s.switch_add,
+                             kit=s.switch_kit)
         layers = {}           # name -> (n_out, 2)
         trim = None           # (start, end) seconds kept of the output (mashup trimmed to song A)
         orig_ref = None       # loudness reference
@@ -393,8 +423,20 @@ class RemixEngine:
         self.prog(0.6, "Loading audio")
         xb = load_stereo(base["path"])
         orig_ref = loud_db(xb)
+        hook_src = None
         if s.mode == "layer":
-            layers["original"] = place(stretch(xb, sp_base), 0.0) * 10 ** (s.orig_db / 20)
+            og = 10 ** (s.orig_db / 20)
+            layers["original"] = place(stretch(xb, sp_base), 0.0) * og
+            need_split = rows and (any(r["orig"] in ("top", "vocals") for r in rows)
+                                   or any(r.get("chops") or r.get("callback") for r in rows))
+            if need_split:
+                st = self._separate(xb, s.stems_engine, ["vocals", "music"], base["path"])
+                self.prog(0.72, "Stretching stems for the section plan")
+                topk = [k for k in st if k not in ("drums", "bass")]
+                layers["orig_top"] = place(stretch(sum(st[k] for k in topk), sp_base), 0.0) * og
+                if "vocals" in st:
+                    layers["orig_vocals"] = place(stretch(st["vocals"], sp_base), 0.0) * og
+                hook_src = layers.get("orig_vocals", layers["orig_top"])
         else:
             want = s.b_keep if s.mode == "mashup" else s.keep
             st = self._separate(xb, s.stems_engine, want, base["path"])
@@ -409,6 +451,12 @@ class RemixEngine:
                 gain = 10 ** (((s.orig_db + 2.0) if s.mode == "genre" else 0.0) / 20)   # the kept parts lead
                 layers[("orig_" if s.mode == "genre" else "B_") + k] = place(stretch(st[k], sp_base), 0.0) * gain
             notes.append(("kept " if s.mode == "genre" else "B: ") + ", ".join(kept))
+            if s.mode == "genre" and rows:
+                kept_layers = [k for k in layers if k.startswith("orig_")]
+                if kept_layers:
+                    hook_src = layers.get("orig_vocals", sum(layers[k] for k in kept_layers))
+                if any(r["orig"] == "full" for r in rows):
+                    layers["original"] = place(stretch(xb, sp_base), 0.0) * 10 ** (s.orig_db / 20)
 
         # ---------------- song A on top (mashup)
         if s.mode == "mashup":
@@ -439,39 +487,117 @@ class RemixEngine:
                          + (f", {'double' if ma == 2 else 'half'}-time" if ma != 1 else ""))
 
         # ---------------- generated parts
-        if gen is not None:
-            h = gen["harmony"]
-            ar = Arranger(gen, gen["bar_sec"], mult, gen["prog_bars"])
-            groups = list(s.add) + (["space"] if set(s.add) & {"chords", "pad", "arp", "lead"} else [])
-            phr = phrases(base)
-            self.prog(0.82, "Arranging new parts on the song's sections")
+        phr = [(r["bar"], r["bars"], r["role"]) for r in rows] if rows else phrases(base)
+        main_parts, sw_parts = {}, {}
+        for which, G, m_ in (("main", gen, mult), ("switch", gen2, mult2)):
+            if G is None:
+                continue
+            h = G["harmony"]
+            ar = Arranger(G, G["bar_sec"], m_, G["prog_bars"])
+            add = list(s.add if which == "main" else s.switch_add)
+            groups = add + (["space"] if set(add) & {"chords", "pad", "arp", "lead"} else [])
+            self.prog(0.82, "Arranging new parts on the song's sections" if which == "main" else "Arranging the switch-up")
             # groove lock: the new parts' kicks where the song's kicks really are
-            beat_g = gen["bar_sec"] / 4
-            gen_off = onset_offset(gen["stems"]["drums"], 0.0, beat_g, 0.008) if "drums" in gen["stems"] else 0.008
+            beat_g = G["bar_sec"] / 4
+            gen_off = onset_offset(G["stems"]["drums"], 0.0, beat_g, 0.008) if "drums" in G["stems"] else 0.008
             song_off = onset_offset(xb, base["beat0"], base["period"], gen_off * sp_base) / sp_base
-            nudge = float(np.clip(song_off - gen_off, -0.04, 0.04))
-            if abs(nudge) > 0.002:
-                notes.append(f"groove lock {nudge * 1000:+.0f} ms")
-            parts = ar.build(phr, lambda b: out_t(b) + nudge, n_out, h["phase"], groups)
+            nd = float(np.clip(song_off - gen_off, -0.04, 0.04))
+            if which == "main":
+                if abs(nd) > 0.002:
+                    notes.append(f"groove lock {nd * 1000:+.0f} ms")
+            parts = ar.build(phr, lambda b, nd=nd: out_t(b) + nd, n_out, h["phase"], groups)
+            if rows:
+                mk = ed.mask(n_out, ed.spans_for(rows, out_t, lambda r, w=which: r["beat"] == w))[:, None]
+                parts = {k: v * mk for k, v in parts.items()}
+            (main_parts if which == "main" else sw_parts).update(parts)
+            notes.append(("new: " if which == "main" else "switch-up: ") + f"{', '.join(add)} ({G['info']['style']}"
+                         + (f", {G['info']['kit']} kit" if G["info"].get("kit") else "") + f", chords {h['roman']})")
+        target = orig_ref - (4.0 if s.mode in ("layer", "mashup") else 2.0) + s.gen_db
+        for tag, parts in (("new_", main_parts), ("sw_", sw_parts)):
             tot = sum(parts.values()) if parts else None
-            if tot is not None and np.any(tot):
-                target = orig_ref - (4.0 if s.mode in ("layer", "mashup") else 2.0) + s.gen_db
-                g = 10 ** ((target - loud_db(tot)) / 20)
-                for k, v in parts.items():
-                    layers["new_" + k] = v * g
-            notes.append(f"new: {', '.join(s.add)} ({s.style}, chords {h['roman']})")
-            # the new bass owns the low end
-            if s.mode == "layer" and s.replace_low and "bass" in s.add and "new_bass" in layers:
-                env = np.abs(layers["new_bass"]).mean(axis=1)
-                k = int(0.25 * SR)
-                env = np.convolve(env, np.ones(k) / k, mode="same")
-                act = np.clip(env / (np.quantile(env[env > 0], 0.6) + 1e-9 if np.any(env > 0) else 1), 0, 1)
-                lo, hi = split_bands(layers["original"], 150.0)
-                layers["original"] = hi + lo * (1 - 0.85 * act[:, None]).astype(np.float32)
+            if tot is None or not np.any(tot):
+                continue
+            g = 10 ** ((target - loud_db(tot)) / 20)
+            for k, v in parts.items():
+                lv = 10 ** (float((s.levels or {}).get(k, 0.0)) / 20)
+                layers[tag + k] = v * g * lv
+        if rows:
+            # the original, section by section: full mix / without drums & bass / vocals only / off
+            has_voc = "orig_vocals" in layers
+
+            def active(name, v):
+                if v == "off":
+                    return False
+                if v == "full":
+                    return name == "original"
+                if name == "original":
+                    return False
+                if s.mode == "layer":
+                    if v == "top":
+                        return name == "orig_top"
+                    return name == ("orig_vocals" if has_voc else "orig_top")
+                if v == "top":
+                    return True
+                return name == "orig_vocals" if has_voc else True
+
+            for name in [k for k in layers if k == "original" or k.startswith("orig_")]:
+                sp_ = ed.spans_for(rows, out_t, lambda r, n_=name: active(n_, r["orig"]))
+                layers[name] = layers[name] * ed.mask(n_out, sp_)[:, None]
+        # the new bass owns the low end
+        nb_ = [layers[k] for k in ("new_bass", "sw_bass") if k in layers]
+        if s.mode == "layer" and s.replace_low and nb_ and "original" in layers:
+            env = np.abs(sum(nb_)).mean(axis=1)
+            k = int(0.25 * SR)
+            env = np.convolve(env, np.ones(k) / k, mode="same")
+            act = np.clip(env / (np.quantile(env[env > 0], 0.6) + 1e-9 if np.any(env > 0) else 1), 0, 1)
+            lo, hi = split_bands(layers["original"], 150.0)
+            layers["original"] = hi + lo * (1 - 0.85 * act[:, None]).astype(np.float32)
+
+        # hook chops & callbacks: the song's own hook, re-cut
+        edits_note = []
+        if rows and hook_src is not None and any(r.get("chops") or r.get("callback") for r in rows):
+            hb = int(s.hook_bar) if s.hook_bar is not None and s.hook_bar >= 0 else int(base.get("first_drop_bar") or 0)
+            a, b = int(out_t(hb) * SR), int(out_t(hb + 2) * SR)
+            hook = hook_src[a:b].copy()
+            if len(hook) and np.any(hook):
+                hook *= 10 ** ((orig_ref - 3.0 - loud_db(hook)) / 20)
+                rng = np.random.default_rng(int(s.seed) * 7 + 1)
+                ch = ed.chop_layer(n_out, hook, rows, out_t, bar_sec / 8, rng)
+                if ch is not None and np.any(ch):
+                    layers["chops"] = ch
+                    edits_note.append("hook chops")
+                cb = ed.callback_layer(n_out, hook, rows, out_t)
+                if cb is not None:
+                    # the original makes room for its own callback
+                    room = ed.mask(n_out, [(out_t(r["bar"]), out_t(r["bar"] + 2)) for r in rows if r.get("callback")])
+                    for k in ("original", "orig_top", "orig_vocals"):
+                        if k in layers:
+                            layers[k] = layers[k] * (1 - room)[:, None]
+                    layers["callbacks"] = cb
+                    edits_note.append("callbacks")
 
         # ---------------- mix
         self.prog(0.9, "Mixing")
         mix = sum(layers.values())
+        if rows:
+            beat = bar_sec / 4
+            n_st = n_ts = 0
+            for i, r in enumerate(rows):
+                if i == 0:
+                    continue
+                t = out_t(r["bar"])
+                if r.get("tapestop"):
+                    ed.tape_stop(mix, t, beat * 2)
+                    n_ts += 1
+                elif r.get("stutter"):
+                    ed.stutter_into(mix, t, beat, 2)
+                    n_st += 1
+            n_be = ed.apply_bar_edits(mix, rows, out_t, beat, s.bar_edits, np.random.default_rng(int(s.seed)))
+            for c, label in ((n_st, "stutters"), (n_ts, "tape stops"), (n_be, "bar edits")):
+                if c:
+                    edits_note.append(f"{c} {label}")
+            if edits_note:
+                notes.append("edits: " + ", ".join(edits_note))
         if trim and not window:
             a, b = int(trim[0] * SR), int(trim[1] * SR)
             mix = mix[a:b].copy()

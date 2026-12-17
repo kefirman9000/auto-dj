@@ -95,6 +95,9 @@ The **Remix** tab combines Auto DJ's analysis with [Studio Lab](https://github.c
 | **Genre remix** | The song is split into stems. The stems you keep (vocals with AI stems, or the music stem) get a new backing in another genre. *Auto* tempo moves to the genre's tempo when that's within 25% (1901 at 144 → DnB at 170), otherwise keeps the song's tempo and writes double- or half-time parts (an 87 BPM song under 174 BPM DnB). |
 | **Mashup** | Song A's vocals / music over song B's drums / bass / music. A is tempo-matched (half / double time when closer) and moved to B's key (relative major/minor counts). A's first drop lands on B's first drop, adjustable in whole bars. Optional generated glue parts on B's chords. |
 
+- **Switch-ups & edits** (Layer and Genre remix): a section flips to another genre, e.g. an **808 switch-up** on the 2nd drop (Switch-up 808, phonk, drill, trap... with its own parts and drum kit), with a **tape stop** into it. Edits come from the original song itself: **stutters** into drops (the drop's first beat repeated faster and faster), **hook chops** (the hook cut into 8ths and re-sequenced, with 16th rolls and octave-up chops), **callbacks** (the hook comes back at the switch-up and, washed out, in the outro) and **bar-end edits** in the drops (stutters, reverses, gates).
+- **Section plan:** every section of the song in a table. Per section, pick the beat (main genre / switch-up genre / none), how much of the original plays (all of it / without its drums & bass / vocals only / off) and its edits. It fills in from your settings; change any cell to make it yours.
+- **Drum kits:** pick any of Studio Lab's kits for the main beat and the switch-up (808, 909, phonk 808, real kits, re-played Amen / Think breaks, DnB kits...). Each new part has its own level.
 - **Idea # / 🎲:** different patterns and sounds, same key and chords. Each idea is cached, so re-rendering with other levels or keeps is quick.
 - **Chords:** the detected progression is shown. Type your own (`i-VI-III-VII` or `1-6-3-7`, one chord per bar, looping) to override it.
 - **⚡ Preview** renders 40 s around the first drop; **💾 Render remix** saves WAV / FLAC / MP3. Tick *Also save every layer* for a folder of stems (original or kept stems, each new part, reverb returns) to finish in a DAW.
@@ -125,6 +128,8 @@ djautomix/stems.py      stem separation (built-in DSP / Demucs AI)
 djautomix/editor.py     section, beat-grid and drop editor
 djautomix/remix.py      remix engine: layer / genre / mashup, section-aware arranging, groove lock
 djautomix/remix_gui.py  the Remix tab
+djautomix/remix_edits.py section plan, switch-ups, stutters, tape stops, hook chops, callbacks, bar-end edits
+djautomix/mashmix.py    mashup mix: a DJ mix where every transition is a mashup
 djautomix/chords.py     per-bar chords + looping progression (and key check) of a song
 djautomix/studiolab.py  bridge to Studio Lab's generator (sgcore): genres, locked-key/tempo/chord parts as stems
 djautomix/live.py       live (streaming) mix playback
