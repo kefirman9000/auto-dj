@@ -63,6 +63,7 @@ class RemixSettings:
     switch_where: str = "off"            # off | 2nd | last | alt | half
     switch_add: list = field(default_factory=lambda: ["drums", "bass"])
     switch_kit: str = ""
+    switch_max_bars: int = 16            # a longer drop switches for this many bars, then the main beat comes back
     stutters: bool = True                # 1.9: stutter into drops (False = into_drop "none")
     tapestops: bool = True               # 1.9: tape stop into switch-ups (False = into_switch "none")
     into_drop: str = "stutter"           # stutter | vocal | rise | gap | mix | none

@@ -105,7 +105,7 @@ def auto_plan(track, s):
     callbacks = bool(getattr(s, "callbacks", True))
     tags = getattr(s, "tags", "off") or "off"
     rows, prev, drop_no, counts = [], None, 0, {}
-    n_switch, n_break_cb = 0, 0
+    n_switch, n_break_cb, sw_run, runs_done = 0, 0, 0, 0
     for b0, nb, role in phr:
         if role == "drop" and prev != "drop":
             drop_no += 1
@@ -118,42 +118,57 @@ def auto_plan(track, s):
             or (where == "last" and drop_no == n_drops)
             or (where == "alt" and drop_no % 2 == 0)
             or (where == "half" and is_second_half(phr, b0)))
-        beat = "switch" if sw else ("main" if s.add else "none")
-        if s.mode == "layer":
-            orig = "top" if sw else "full"
+        # a switch-up lasts 16 bars at most (a whole long drop of 808 wears thin); the drop comes back after it
+        cap = int(getattr(s, "switch_max_bars", 16) or 0)
+        left = cap - sw_run if cap else 10 ** 9           # bars this switch-up still has
+        if sw and (left < 4 or (runs_done and where in ("2nd", "last"))):
+            sw = False                    # "2nd drop" / "last drop" is one switch-up, even in one long drop
+        if sw and nb >= left + 4:
+            pieces = [(b0, left, True), (b0 + left, nb - left, False)]
         else:
-            orig = "top"
-        prev_beat = rows[-1]["beat"] if rows else None
-        starts_switch = sw and prev_beat != "switch"
-        returns = (not sw) and prev_beat == "switch" and role in ("drop", "verse")
-        new_drop = role == "drop" and prev != "drop"
-        into = "none"
-        if rows:
-            if starts_switch:
-                into = into_switch
-            elif returns:
-                into = into_return
-            elif new_drop:
-                into = MIX_CYCLE[(drop_no - 1) % len(MIX_CYCLE)] if into_drop == "mix" else into_drop
-        cb = "off"
-        if callbacks:
-            if starts_switch:
-                n_switch += 1
-                # the first switch-up states the hook (call & response chops already open with it)
-                cb = ("off" if chops == "call" else "hook") if n_switch == 1 else "screwed"
-            elif returns:
-                cb = "reverse"
-            elif role == "outro":
-                cb = "washed"
-            elif role == "break" and prev == "drop" and n_break_cb == 0:
-                cb = "echo"
-                n_break_cb += 1
-        rows.append(dict(
-            bar=int(b0), bars=int(nb), role=role, name=name, beat=beat, orig=orig, into=into,
-            chops=chops if sw else "off", callback=cb,
-            tags=(tags == "switch" and sw) or (tags == "drops" and role == "drop"),
-        ))
-        prev = role
+            pieces = [(b0, nb, sw)]
+        name0 = name
+        for b0, nb, sw in pieces:
+            beat = "switch" if sw else ("main" if s.add else "none")
+            if s.mode == "layer":
+                orig = "top" if sw else "full"
+            else:
+                orig = "top"
+            prev_beat = rows[-1]["beat"] if rows else None
+            starts_switch = sw and prev_beat != "switch"
+            returns = (not sw) and prev_beat == "switch" and role in ("drop", "verse")
+            new_drop = role == "drop" and prev != "drop"
+            into = "none"
+            if rows:
+                if starts_switch:
+                    into = into_switch
+                elif returns:
+                    into = into_return
+                elif new_drop:
+                    into = MIX_CYCLE[(drop_no - 1) % len(MIX_CYCLE)] if into_drop == "mix" else into_drop
+            cb = "off"
+            if callbacks:
+                if starts_switch:
+                    n_switch += 1
+                    # the first switch-up states the hook (call & response chops already open with it)
+                    cb = ("off" if chops == "call" else "hook") if n_switch == 1 else "screwed"
+                elif returns:
+                    cb = "reverse"
+                elif role == "outro":
+                    cb = "washed"
+                elif role == "break" and prev == "drop" and n_break_cb == 0:
+                    cb = "echo"
+                    n_break_cb += 1
+            rows.append(dict(
+                bar=int(b0), bars=int(nb), role=role, name=name, beat=beat, orig=orig, into=into,
+                chops=chops if sw else "off", callback=cb,
+                tags=(tags == "switch" and sw) or (tags == "drops" and role == "drop"),
+            ))
+            if not sw and sw_run:
+                runs_done += 1
+            sw_run = sw_run + nb if sw else 0
+            prev = role
+            name = name0 + " (back)"
     return rows
 
 
@@ -549,8 +564,8 @@ def _add(out, x, a):
 
 
 def chop_layer(n_out, hook, rows, out_t, eighth, rng, hooks_for=None):
-    """Re-sequenced hook chops over every row that asks for them. 'call' rows: call & response, 2 bars of the
-    hook as it is, then 2 bars of chops answering it. -> (layer, [(t0, t1) where the hook plays straight])."""
+    """Re-sequenced hook chops over the first 4 of every 8 bars of the rows that ask for them (the other 4 are
+    the original's). 'call' rows: call & response, 2 bars of the hook as it is, then 2 bars of chops answering it. -> (layer, [(t0, t1) where the hook plays straight])."""
     out = np.zeros((n_out, 2), np.float32)
     straight = []
     L = int(round(eighth * SR))
@@ -568,6 +583,9 @@ def chop_layer(n_out, hook, rows, out_t, eighth, rng, hooks_for=None):
         pats = rng.permutation(len(CHOP_PATTERNS))
         k = 0
         while k < r["bars"]:
+            if k % 8 >= 4:
+                k += 1                    # the 2nd half of every 8 bars belongs to the original again
+                continue
             if kind == "call" and (k // 2) % 2 == 0:
                 n2 = min(2, r["bars"] - k)
                 seg = _fade(h[: int(round(n2 * 8 * eighth * SR))].copy(), 4)
@@ -665,9 +683,11 @@ def tag_layer(n_out, word, rows, out_t, beat):
     out = np.zeros((n_out, 2), np.float32)
     any_ = False
     for r in rows:
-        if not r.get("tags") or r.get("chops") == "call":
-            continue                      # (call & response opens every 4 bars with the hook itself)
+        if not r.get("tags"):
+            continue
         for k in range(0, r["bars"], 4):
+            if _on(r.get("chops")) and k % 8 == 0:
+                continue                  # the chops already open these 8 bars
             if k == 0 and r.get("callback") not in (None, "off", False, "reverse", "echo"):
                 continue                  # the callback is already on the row's first bar
             any_ |= _add(out, one, int(round(out_t(r["bar"] + k) * SR)))
