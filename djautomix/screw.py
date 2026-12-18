@@ -347,6 +347,41 @@ def echo_throws(y, times, beat, amount):
     return out
 
 
+def audible_808(x, part):
+    """An 808 that small speakers can play: a sub alone (under 60 Hz) all but disappears on laptop / phone
+    speakers and earbuds. Bass: parallel distortion, its harmonics (100-400 Hz) high-passed in under the clean
+    sub. Drums: a little saturation and the kick's 80-200 Hz body brought forward."""
+    import scipy.signal as sps
+    x = x.astype(np.float32)
+    pk = float(np.max(np.abs(x))) + 1e-9
+    if part == "bass":
+        n = x / pk
+        dist = np.tanh(5.0 * n) * pk
+        dist = sps.sosfilt(sps.butter(2, 90, btype="high", fs=SR, output="sos"), dist, axis=0)
+        dist = sps.sosfilt(sps.butter(2, 900, fs=SR, output="sos"), dist, axis=0)
+        y = (x + 0.7 * dist).astype(np.float32)
+        return _eq(y, [("lowshelf", 60, -9.0), ("peak", 100, 5.0)])
+    if part == "drums":
+        body = sps.sosfilt(sps.butter(2, [80, 200], btype="band", fs=SR, output="sos"), x, axis=0)
+        y = x + 0.8 * body
+        y = (np.tanh(1.6 * y / pk) * pk / np.tanh(1.6)).astype(np.float32)
+        return _eq(y, [("lowshelf", 50, -6.0), ("peak", 120, 4.0), ("highshelf", 5000, 3.0)])
+    return x
+
+
+def _eq(x, bands):
+    """Shelves / peaks with pedalboard (unchanged without it). The 808 balance: less sub, more punch."""
+    pb = _pb()
+    if pb is None:
+        return x
+    fx = []
+    for kind, f, g in bands:
+        fx.append(pb.LowShelfFilter(cutoff_frequency_hz=f, gain_db=g, q=0.7) if kind == "lowshelf" else
+                  pb.HighShelfFilter(cutoff_frequency_hz=f, gain_db=g, q=0.7) if kind == "highshelf" else
+                  pb.PeakFilter(cutoff_frequency_hz=f, gain_db=g, q=1.0))
+    return pb.Pedalboard(fx)(np.ascontiguousarray(x.T), SR).T.astype(np.float32)
+
+
 # ------------------------------------------------------------------ the whole thing
 def render(track, x, s, log=print, progress=None, top=None, make_beat=None):
     """track: Auto DJ analysis; x: (n, 2) the song at SR; top: the song without its drums & bass (for under the
@@ -430,8 +465,15 @@ def render(track, x, s, log=print, progress=None, top=None, make_beat=None):
                 i = j + 1
             tot = sum(beat_mix.values())
             if np.any(tot):
-                g_ = 10 ** ((ref - 3.0 + float(s.beat_db) - loud_db(tot)) / 20)
-                beat_mix = {k: v * g_ for k, v in beat_mix.items()}
+                # each part at its own level: the drums (kick, snare, hats) up front where the song's own drums
+                # were, the 808 bass under them - leveled together, the long 808 boom would pull the kick down
+                lv = {"drums": -1.0, "bass": -5.0}
+                for k in list(beat_mix):
+                    if np.any(beat_mix[k]):
+                        beat_mix[k] = audible_808(beat_mix[k], k)
+                for k, v in list(beat_mix.items()):
+                    if np.any(v):
+                        beat_mix[k] = v * 10 ** ((ref + lv.get(k, -6.0) + float(s.beat_db) - loud_db(v)) / 20)
                 notes_beat.append(f"808 beat: {', '.join(groups)} ({G['info']['style']}, {out_bpm * mult:.0f} BPM"
                                   + (f" = {'double' if mult == 2 else 'half'} time" if mult != 1 else "")
                                   + f", chords {G['harmony']['roman']})")
