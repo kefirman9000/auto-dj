@@ -403,20 +403,36 @@ def _fit_grid(beat_times, oenv, duration, kicks=None):
         i = int(np.argmax(cs))
         return cs[i], float(bs[i])
 
+    switched = False
     if kicks is not None and len(kicks) >= 32:
         k0, kb = kpeak(b2, 0.3)
         best = (k0, kb)
-        for k in (1.5, 0.75, 2 / 3, 4 / 3):
-            c = fold(b2 * k)
+        # every tempo in the DJ range, scored by how well the kicks line up with it (catches 4:3, 2:3, 4:5...)
+        kt = np.asarray(kicks, float)
+        grid = np.arange(TEMPO_MIN, TEMPO_MAX, 0.05)
+        sc = np.abs(np.exp(2j * np.pi * np.outer(grid / 60.0, kt)).mean(axis=1))
+        for i in np.argsort(sc)[::-1][:5]:
+            c = float(grid[i])
             if abs(c / b2 - 1) < 0.02 or abs(c / b2 - 2) < 0.04 or abs(c / b2 - 0.5) < 0.01:
                 continue
-            kc, cb = kpeak(c, c * 0.004)
+            kc, cb = kpeak(c, 0.1)
             if os.environ.get("DJAM_DEBUG"):
-                print(f"  tempo {b2:.2f} kicks {k0:.3f} @ {kb:.3f}; x{k:.2f} -> {cb:.3f} kicks {kc:.3f}")
+                print(f"  tempo {b2:.2f} kicks {k0:.3f} @ {kb:.3f}; scan -> {cb:.3f} kicks {kc:.3f}")
             if kc > best[0] * 1.4 and kc > 0.1:
                 best = (kc, cb)
         if best[1] != kb:
+            # swing: swung kicks sit on triplet positions, so a grid 1.5x the real beat can fit them best;
+            # when 2/3 of the new tempo fits nearly as well, that slower one is the beat
+            alt = best[1] * 2 / 3
+            if alt >= TEMPO_MIN * 0.98:
+                ka, ab = kpeak(alt, 0.1)
+                if os.environ.get("DJAM_DEBUG"):
+                    print(f"  swing check: {best[1]:.3f} ({best[0]:.3f}) vs {ab:.3f} ({ka:.3f})")
+                if ka >= 0.55 * best[0] and ka > 0.1:
+                    best = (ka, ab)
+        if best[1] != kb:
             b2 = best[1]                  # triplet / 4:3 error: the kicks only meet the old grid every 3rd beat
+            switched = True
         elif k0 > 0.05:
             b2 = kb                       # fine tempo from the kicks: the whole song's worth of them, no drift
     # snap to a "nice" tempo (most produced music is integer BPM), but only when the grid would drift
@@ -427,6 +443,12 @@ def _fit_grid(beat_times, oenv, duration, kicks=None):
             b2 = nice
             break
     _, b2, ph = search([b2], 400)
+    if switched and kicks is not None and len(kicks) >= 32:
+        # the grid's phase came from a search led by the wrong tempo: put the beats where the kicks are
+        kt = np.asarray(kicks, float)
+        z = np.mean(np.exp(2j * np.pi * kt * b2 / 60.0))
+        if abs(z) > 0.1:
+            ph = (np.angle(z) / (2 * np.pi)) * 60.0 / b2
     period = 60.0 / b2
     t0 = ph % period
     grid = np.arange(t0, duration, period)

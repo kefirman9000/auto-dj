@@ -854,7 +854,21 @@ class RemixPanel(QWidget):
                 print("Could not list genres:", e)
         self.cs_beat.setToolTip("The 808 beat that takes over the song's drums & bass after the intro "
                                 "(written in the slowed song's key and chords)")
+        self.cs_beat.insertItem(1, "808 on 1 and 3 under the song (keeps its drums)", "kick808")
         self.cs_rolls = QCheckBox("Rolled bars (the phrase's last beat in quarters, 8ths, 16ths)")
+        self.cs_follow = QCheckBox("808 plays the song's own bassline")
+        self.cs_follow.setChecked(True)
+        self.cs_engine = QComboBox()
+        self.cs_engine.addItem("Built-in stems (fast)", "dsp")
+        if stem_mod.demucs_available():
+            self.cs_engine.addItem("AI stems - Demucs (cleaner)", "demucs")
+            self.cs_engine.setCurrentIndex(1)
+        self.cs_engine.setToolTip("How the song's own drums & bass are taken out under the 808. Demucs is much "
+                                  "cleaner (install it from the AI button at the top of the window).")
+        self.cs_mute_song = QCheckBox("Mute song")
+        self.cs_mute_beat = QCheckBox("Mute 808")
+        for c in (self.cs_mute_song, self.cs_mute_beat):
+            c.setToolTip("Listening aid: hear one part alone in the preview")
         self.cs_glide = QCheckBox("Intro slows down from full speed (no new beat only)")
         self.cs_brake = QCheckBox("Brake at the end")
         g.addWidget(QLabel("Preset"), 0, 0)
@@ -867,8 +881,13 @@ class RemixPanel(QWidget):
         g.addWidget(QLabel("808 beat"), 2, 0)
         g.addWidget(self.cs_beat, 2, 1)
         g.addWidget(self.cs_rolls, 2, 2, 1, 2)
-        g.addWidget(self.cs_glide, 2, 4, 1, 2)
-        g.addWidget(self.cs_brake, 2, 6, 1, 2)
+        g.addWidget(self.cs_follow, 2, 4, 1, 2)
+        g.addWidget(QLabel("Stems"), 5, 0)
+        g.addWidget(self.cs_engine, 5, 1)
+        g.addWidget(self.cs_glide, 5, 2, 1, 2)
+        g.addWidget(self.cs_brake, 5, 4)
+        g.addWidget(self.cs_mute_song, 5, 5)
+        g.addWidget(self.cs_mute_beat, 5, 6)
         self.cs_knobs = {}
         for i, (k, lab, tip) in enumerate(self.CS_KNOBS):
             sp = QSpinBox()
@@ -918,7 +937,9 @@ class RemixPanel(QWidget):
     def _screw_settings(self):
         d = {"slow": self.cs_slow.currentData(), "rate": self.cs_rate.value() / 100, "semis": self.cs_semis.value(),
              "glide": self.cs_glide.isChecked(), "brake": self.cs_brake.isChecked(),
-             "beat": self.cs_beat.currentData() or "", "rolls": self.cs_rolls.isChecked()}
+             "beat": self.cs_beat.currentData() or "", "rolls": self.cs_rolls.isChecked(),
+             "follow_bass": self.cs_follow.isChecked(), "mute_song": self.cs_mute_song.isChecked(),
+             "mute_beat": self.cs_mute_beat.isChecked()}
         d.update({k: sp.value() / 100 for k, sp in self.cs_knobs.items()})
         return d
 
@@ -1203,6 +1224,7 @@ class RemixPanel(QWidget):
             bar_edits=self.ed_bars.currentData() or "off", hook_bar=self.hook_bar.value())
         if m == "screw":
             s.screw = self._screw_settings()
+            s.stems_engine = self.cs_engine.currentData() or "dsp"
             if save:
                 self.cfg.setValue("cs_preset", self.cs_preset.currentData())
         if with_plan and self.plan_edited and self.plan_rows and m in ("layer", "genre"):

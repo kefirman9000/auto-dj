@@ -1,6 +1,7 @@
 """Chopped & Screwed: a slowed-down 808 switch-up of the song. The song is slowed (pitch following the speed,
-in whole semitones so it stays in tune), an 808 beat from Studio Lab (Switch-up 808 by default, in double time
-over the slowed tempo: rolling hats, half-time 808s) takes over its drums and bass after the intro, and it is
+in whole semitones so it stays in tune), an 808 beat from Studio Lab (Switch-up 808 by default, slowed down to
+the song's own felt tempo, never doubled) takes over its drums and bass after the intro, its 808 playing the
+song's own bassline, and it is
 chopped in whole bars the way DJ Screw did with two copies of the record: 1- and 2-bar back-ups, and "ch-ch-ch"
 quarter-note chops on the next downbeat (the beat drops out for that bar, then slams back in).
 
@@ -22,18 +23,21 @@ import numpy as np
 from .dsp import SR
 
 PRESETS = {
-    "classic": dict(label="Screwed 808 switch-up", slow="classic", rate=0.75, semis=0.0, chop=0.55, lowpass=0.3,
+    "classic": dict(label="Screwed 808 switch-up", slow="classic", rate=0.84, semis=0.0, chop=0.55, lowpass=0.3,
                     vinyl=0.15, reverb=0.15, saturation=0.25, sub=0.3, width=1.0, echo=0.5, glide=False, brake=True,
                     beat="switchup_808", rolls=False),
     "slowed": dict(label="Slowed + reverb (no new beat)", slow="classic", rate=0.82, semis=0.0, chop=0.0,
                    lowpass=0.15, vinyl=0.1, reverb=0.55, saturation=0.1, sub=0.3, width=1.2, echo=0.2, glide=False,
                    brake=True, beat="", rolls=False),
-    "aggressive": dict(label="Hard 808 + heavy chops", slow="classic", rate=0.75, semis=0.0, chop=0.9, lowpass=0.25,
+    "aggressive": dict(label="Hard 808 + heavy chops", slow="classic", rate=0.8, semis=0.0, chop=0.9, lowpass=0.25,
                        vinyl=0.15, reverb=0.1, saturation=0.4, sub=0.4, width=1.0, echo=0.4, glide=False,
                        brake=True, beat="switchup_808_hard", rolls=True),
-    "dreamy": dict(label="Wave / dreamy", slow="hybrid", rate=0.8, semis=-1.0, chop=0.3, lowpass=0.45,
+    "dreamy": dict(label="Wave / dreamy", slow="hybrid", rate=0.89, semis=-1.0, chop=0.3, lowpass=0.45,
                    vinyl=0.25, reverb=0.6, saturation=0.15, sub=0.3, width=1.3, echo=0.8, glide=False, brake=True,
                    beat="ethereal_wave", rolls=False),
+    "kick808": dict(label="Slowed + 808 under the song (keeps its drums)", slow="classic", rate=0.84,
+                    semis=0.0, chop=0.35, lowpass=0.2, vinyl=0.1, reverb=0.15, saturation=0.2, sub=0.0, width=1.0,
+                    echo=0.4, glide=False, brake=True, beat="kick808", rolls=False),
     "slab": dict(label="Houston slab (Studio Lab's screwed genre)", slow="classic", rate=0.75, semis=0.0, chop=0.55,
                  lowpass=0.35, vinyl=0.2, reverb=0.15, saturation=0.3, sub=0.4, width=1.0, echo=0.5, glide=False,
                  brake=True, beat="screwed_slab", rolls=False),
@@ -49,7 +53,7 @@ CHOPS = ("back1", "back2", "half", "stutter", "bar", "stop")
 @dataclass
 class ScrewSettings:
     slow: str = "classic"       # classic | modern | hybrid
-    rate: float = 0.75          # playback speed (0.75 = 75 %)
+    rate: float = 0.84          # playback speed (0.84 = 84 % = -3 semitones)
     semis: float = 0.0          # extra pitch (modern / hybrid)
     chop: float = 0.55          # chopping intensity 0..1
     lowpass: float = 0.35       # 0 = open .. 1 = very dark
@@ -66,6 +70,9 @@ class ScrewSettings:
     beat_kit: str = ""
     beat_db: float = 0.0
     rolls: bool = False         # also rolled bars (the phrase's last beat in quarters, 8ths, 16ths)
+    follow_bass: bool = True    # the 808 plays the song's own bass notes (Studio Lab's rhythm, the song's notes)
+    mute_song: bool = False     # listening aids: hear the 808 alone / the song alone
+    mute_beat: bool = False
     seed: int = 1
 
     @classmethod
@@ -369,6 +376,127 @@ def audible_808(x, part):
     return x
 
 
+# ------------------------------------------------------------------ the song's bassline -> an 808
+def bass_notes(bass, track, slots_per_beat=2):
+    """The song's bass note (MIDI) for every 8th of the beat grid (source time), None where the bass is silent.
+    Harmonic sum: each candidate note (C1-C3) scored by its first five harmonics, so the 3rd-5th harmonics
+    (100-650 Hz, where neighbouring notes are far apart) decide what the low fundamental alone can't, over a
+    window of at least 0.35 s around the 8th. The 808 folds the note into its own octave, so the note name is
+    what counts."""
+    m = bass.mean(axis=1) if bass.ndim == 2 else bass
+    per = 60.0 / track["bpm"] / slots_per_beat
+    t0 = float(track["beat0"]) % per
+    n = int((len(m) / SR - t0) / per)
+    L = int(max(per, 0.35) * SR)
+    nfft = 1 << int(np.ceil(np.log2(L * 2)))
+    fr = np.fft.rfftfreq(nfft, 1 / SR)
+    win = np.hanning(L)
+    cand = np.arange(24, 49)                         # C1 .. C3
+    f0 = 440.0 * 2 ** ((cand - 69) / 12)
+    wts = np.array([1.0, 0.9, 0.8, 0.7, 0.6])
+    Ls = int(per * SR)
+    rms = np.array([np.sqrt(np.mean(m[int((t0 + i * per) * SR):int((t0 + i * per) * SR) + Ls] ** 2) + 1e-12)
+                    for i in range(n)])
+    floor = max(np.quantile(rms, 0.3) * 1.5, rms.max() * 0.05) if n else 0
+    notes = []
+    for i in range(n):
+        c = int((t0 + (i + 0.5) * per) * SR)
+        a_ = max(0, c - L // 2)
+        seg = m[a_:a_ + L]
+        if len(seg) < L or rms[i] < floor:
+            notes.append(None)
+            continue
+        sp = np.abs(np.fft.rfft(seg * win, nfft))
+        sc = np.zeros(len(cand))
+        for h, w in enumerate(wts, 1):
+            sc += w * np.interp(f0 * h, fr, sp)
+        notes.append(int(cand[int(np.argmax(sc))]))
+    out = list(notes)
+    for i in range(1, n - 1):
+        w = [v % 12 for v in notes[i - 1:i + 2] if v is not None]
+        if notes[i] is not None and len(w) == 3 and w[0] == w[2] != w[1]:
+            out[i] = notes[i - 1]                      # a one-8th glitch between two equal notes
+    return {"t0": t0, "per": per, "notes": out}
+
+
+def note_at(bn, t_src):
+    """The song's bass note at source time t (the last one sounding)."""
+    i = int((t_src - bn["t0"]) / bn["per"])
+    for j in range(min(i, len(bn["notes"]) - 1), max(-1, i - 8), -1):
+        if 0 <= j < len(bn["notes"]) and bn["notes"][j] is not None:
+            return bn["notes"][j]
+    return None
+
+
+def synth_808(n_out, hits, decay=0.7):
+    """An 808: hits = [(t0, t1, midi)] in output seconds. Sine folded into E1-E2, a pitch punch at the start
+    (from 2x down to the note in ~15 ms), glides between notes that touch, a long decay and a click-free end."""
+    out = np.zeros(n_out, np.float32)
+    prev_f, prev_end = None, -1.0
+    for t0, t1, midi in hits:
+        a, b = int(t0 * SR), min(n_out, int(t1 * SR))
+        if b - a < 64 or midi is None:
+            continue
+        mm = midi
+        while mm >= 40:
+            mm -= 12
+        while mm < 28:
+            mm += 12
+        f = 440.0 * 2 ** ((mm - 69) / 12)
+        tt = np.arange(b - a) / SR
+        fcur = f * (1 + 1.0 * np.exp(-tt / 0.012))
+        if prev_f is not None and abs(t0 - prev_end) < 0.02 and abs(prev_f - f) > 0.5:
+            g = np.clip(tt / 0.04, 0, 1)
+            fcur = prev_f + (f - prev_f) * g             # legato: glide from the last note
+        ph = 2 * np.pi * np.cumsum(fcur) / SR
+        env = np.minimum(1.0, tt / 0.003) * np.exp(-tt / decay)
+        r = min(len(env), int(0.015 * SR))
+        env[-r:] *= np.linspace(1, 0, r)
+        out[a:b] += (np.sin(ph) * env).astype(np.float32)
+        prev_f, prev_end = f, t1
+    return np.stack([out, out], axis=1) * 0.5
+
+
+def strong_kicks(x, per):
+    """Kick drums only: peaks of the sub-100 Hz attack envelope that stand out (above 40 % of the loud ones),
+    at least a 16th apart."""
+    import librosa
+    import scipy.signal as sps
+    m = x.mean(axis=1) if x.ndim == 2 else x
+    lo = sps.sosfilt(sps.butter(4, 100, fs=SR, output="sos"), m).astype(np.float32)
+    hop = 256
+    env = librosa.onset.onset_strength(y=lo, sr=SR, hop_length=hop, n_mels=32, fmax=400)
+    if not np.any(env):
+        return []
+    thr = 0.55 * np.quantile(env[env > 0], 0.98)
+    dist = max(1, int(per / 4 * SR / hop))
+    pk, _ = sps.find_peaks(env, height=thr, distance=dist)
+    tt = librosa.frames_to_time(pk, sr=SR, hop_length=hop)
+    # a kick's energy is down low; a snare's low end comes with far more 150-600 Hz body
+    sub = sps.sosfilt(sps.butter(4, [30, 90], btype="band", fs=SR, output="sos"), m)
+    body = sps.sosfilt(sps.butter(4, [150, 600], btype="band", fs=SR, output="sos"), m)
+    L = int(0.06 * SR)
+    if not len(tt):
+        return []
+    r = []
+    for t in tt:
+        a = int(t * SR)
+        r.append(np.log10((np.mean(sub[a:a + L] ** 2) + 1e-12) / (np.mean(body[a:a + L] ** 2) + 1e-12)))
+    r = np.array(r)
+    # relative to this song: the hits with the most low end for their body are the kicks
+    hi = np.quantile(r, 0.9)
+    return [float(t) for t, v in zip(tt, r) if v >= hi - 0.6]
+
+
+def onsets_in(x, lo_hz=200):
+    """Attack times (s) of a part (its low end)."""
+    import librosa
+    import scipy.signal as sps
+    m = x.mean(axis=1) if x.ndim == 2 else x
+    lo = sps.sosfilt(sps.butter(4, lo_hz, fs=SR, output="sos"), m).astype(np.float32)
+    return librosa.onset.onset_detect(y=lo, sr=SR, units="time", hop_length=128, backtrack=True)
+
+
 def _eq(x, bands):
     """Shelves / peaks with pedalboard (unchanged without it). The 808 balance: less sub, more punch."""
     pb = _pb()
@@ -383,7 +511,7 @@ def _eq(x, bands):
 
 
 # ------------------------------------------------------------------ the whole thing
-def render(track, x, s, log=print, progress=None, top=None, make_beat=None):
+def render(track, x, s, log=print, progress=None, top=None, make_beat=None, bass=None, drums=None):
     """track: Auto DJ analysis; x: (n, 2) the song at SR; top: the song without its drums & bass (for under the
     new beat); make_beat(out_bpm, semis) -> (studio lab parts, mult) or None. -> (audio, info)."""
     from .remix import stretch, loud_db, Arranger, phrases
@@ -392,7 +520,8 @@ def render(track, x, s, log=print, progress=None, top=None, make_beat=None):
     dur = len(x) / SR
     per = 60.0 / track["bpm"]
     ref = loud_db(x)
-    want_beat = bool(s.beat) and make_beat is not None
+    kick808 = s.beat == "kick808"
+    want_beat = bool(s.beat) and make_beat is not None and not kick808
     rate = s.tuned_rate()
     semis = s.total_semis()
 
@@ -480,10 +609,58 @@ def render(track, x, s, log=print, progress=None, top=None, make_beat=None):
             else:
                 beat_mix = None
 
+    # output time -> source time (through the slowdown and the chops)
+    bt_src = [float(v) for v in track["bar_times"]]
+
+    def to_src(T):
+        k = int(np.searchsorted(bar_out, T, side="right")) - 1
+        if k < 0 or k >= len(bars) or bars[k][1] is None:
+            return None
+        b = bars[k][1]
+        return bt_src[min(b, len(bt_src) - 1)] + (T - bar_out[k]) * rate
+
+    bn = bass_notes(bass, track) if bass is not None and (s.follow_bass or kick808) else None
+
+    # the 808 plays the song's own notes: Studio Lab's rhythm (its 808 hits), the song's bass under them
+    if beat_mix is not None and bn is not None and s.follow_bass and "bass" in beat_mix and np.any(beat_mix["bass"]):
+        on = onsets_in(beat_mix["bass"])
+        hits, last = [], None
+        for i, T in enumerate(on):
+            T1 = on[i + 1] if i + 1 < len(on) else T + 4 * beat
+            T1 = min(T1, T + 4 * beat)
+            ts = to_src(T)
+            nt = note_at(bn, ts) if ts is not None else None
+            nt = last if nt is None else nt
+            if nt is not None:
+                hits.append((T, T1, nt + semis))
+                last = nt
+        if hits:
+            lv = loud_db(beat_mix["bass"])
+            new = audible_808(synth_808(n_out, hits), "bass")
+            beat_mix["bass"] = new * 10 ** ((lv - loud_db(new)) / 20)
+            notes_beat.append(f"808 follows the song's bassline ({len(hits)} notes)")
+
+    # lighter: the song keeps its own drums, an 808 on beats 1 and 3 of every bar (the song's bass note there)
+    if kick808 and bn is not None:
+        hits = []
+        for k_, (e, b, onb) in enumerate(bars):
+            if b is None or roles[b] == "intro" or b + 1 >= len(bt_src):
+                continue
+            for q in (0, 2):
+                v = bt_src[b] + q * per
+                nt = note_at(bn, v + 0.02)
+                if nt is not None:
+                    T = bar_out[k_] + q * beat
+                    hits.append((T, T + 2 * beat, nt + semis))
+        if hits:
+            b8 = audible_808(synth_808(n_out, hits, decay=0.45), "bass")
+            beat_mix = {"bass": b8 * 10 ** ((ref - 7.0 + float(s.beat_db) - loud_db(b8)) / 20)}
+            notes_beat.append(f"808 on beats 1 and 3 ({len(hits)} hits, the song's own bass notes)")
+
     # the song: whole where there's no new beat (intro, chop bars), without its own drums & bass under the 808
     prog(0.6, "Tape, vinyl and space")
     song = full
-    if beat_mix is not None and top is not None:
+    if beat_mix is not None and top is not None and not kick808:
         top_s, _ = slow(render_edits(top, segs), glide)
         top_s = top_s[:n_out] if len(top_s) >= n_out else np.vstack([top_s, np.zeros((n_out - len(top_s), 2), np.float32)])
         on = np.zeros(n_out, np.float32)
@@ -516,8 +693,10 @@ def render(track, x, s, log=print, progress=None, top=None, make_beat=None):
                                         dry_level=1.0 - 0.25 * s.reverb, width=1.0)])(
             np.ascontiguousarray(np.vstack([song, np.zeros((int(2.5 * SR), 2), np.float32)]).T), SR).T.astype(np.float32)
     song = widen(song, s.width)
-    y = song
-    if beat_mix is not None:
+    if kick808 and beat_mix is not None:
+        song = _eq(song, [("lowshelf", 70, -4.0)])     # room for the 808 under the song's own kick
+    y = song * (0.0 if s.mute_song else 1.0)
+    if beat_mix is not None and not s.mute_beat:
         bsum = sum(beat_mix.values())
         import os as _os
         if _os.environ.get("DJAM_DEBUG_BEAT"):
@@ -544,7 +723,8 @@ def render(track, x, s, log=print, progress=None, top=None, make_beat=None):
             tape_stop(y, t_end, 2 * beat)
             y = y[: int(t_end * SR) + int(0.05 * SR)]
             y[-int(0.05 * SR):] = 0
-    y *= 10 ** ((ref - loud_db(y)) / 20)
+    if not (s.mute_song or s.mute_beat):
+        y *= 10 ** ((ref - loud_db(y)) / 20)
 
     counts = {}
     for _, k in plan:
