@@ -30,7 +30,7 @@ SWITCH_FIRST = ["switchup_808", "switchup_808_dj", "switchup_808_hard", "switchu
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".aiff", ".aif", ".opus", ".wma"}
 SECTION_COLORS = {"Intro": "#3b82f6", "Build": "#f59e0b", "Drop": "#ef4444", "Chorus": "#ef4444",
                   "Breakdown": "#10b981", "Verse": "#8b8f98", "Outro": "#6366f1"}
-DEFAULT_ADD = {"layer": ["drums", "pad"], "genre": ["drums", "bass", "chords", "pad"], "mashup": []}
+DEFAULT_ADD = {"layer": ["drums", "pad"], "genre": ["drums", "bass", "chords", "pad"], "mashup": [], "screw": []}
 
 
 def fmt(sec):
@@ -407,6 +407,8 @@ class RemixPanel(QWidget):
 
         self.mm_box = self._mashmix_panel()
         lay.addWidget(self.mm_box)
+        self.cs_box = self._screw_panel()
+        lay.addWidget(self.cs_box)
         self.row_w = QTabWidget()
         sound = QWidget()
         row = QHBoxLayout(sound)
@@ -672,34 +674,56 @@ class RemixPanel(QWidget):
         h.addWidget(sw, 3)
         eb = QGroupBox("Edits from the original song")
         e = QGridLayout(eb)
-        self.ed_stutter = QCheckBox("Stutter into drops (the drop's first beat, faster and faster)")
-        self.ed_tape = QCheckBox("Tape stop into switch-ups")
-        self.ed_chops = QCheckBox("Hook chops on switch-ups (8ths, 16th rolls, octave-up)")
-        self.ed_callback = QCheckBox("Callbacks (the hook comes back at the switch-up and in the outro)")
-        for i, c in enumerate((self.ed_stutter, self.ed_tape, self.ed_chops, self.ed_callback)):
-            c.setChecked(True)
-            c.toggled.connect(self._refresh_plan)
-            e.addWidget(c, i, 0, 1, 2)
+        def combo(choices, cfg_key, default, tip):
+            c = QComboBox()
+            for v, lab in choices:
+                c.addItem(lab, v)
+            c.setCurrentIndex(max(0, c.findData(self.cfg.value(cfg_key, default))))
+            c.setToolTip(tip)
+            c.currentIndexChanged.connect(self._refresh_plan)
+            return c
+
+        self.ed_into_drop = combo(ed.INTO_DROP, "ed_into_drop", "stutter",
+                                  "The last beats before each drop: the drop's first beat repeated faster and faster, "
+                                  "the hook's first word rolled (vocal stutter), a stutter that climbs in pitch, or a gap")
+        self.ed_into_switch = combo(ed.INTO_SWITCH, "ed_into_switch", "tapestop", "How the song goes into a switch-up")
+        self.ed_into_return = combo(ed.INTO_RETURN, "ed_into_return", "rewind",
+                                    "How the song comes back from a switch-up to the main beat")
+        self.ed_chops = combo(ed.CHOP_CHOICES[1:] + ed.CHOP_CHOICES[:1], "ed_chops", "call",
+                              "The hook re-cut over switch-ups: chops (8ths, 16th rolls, octave-up), or call & response "
+                              "(2 bars of the real hook, then 2 bars of chops answering it)")
+        self.ed_tags = combo(ed.TAGS, "ed_tags", "off", "The hook's strongest word on the 1 of every 4 bars, with an echo")
+        self.ed_callback = QCheckBox("Callbacks: the hook comes back (switch-ups, screwed on later ones, "
+                                     "a reverse swell on the way back, an echo in the breakdown, washed out in the outro)")
+        self.ed_callback.setChecked(self.cfg.value("ed_callback", "true") in ("true", True))
+        self.ed_callback.toggled.connect(self._refresh_plan)
         self.ed_bars = QComboBox()
         for v, lab in ed.EDIT_DENSITY:
             self.ed_bars.addItem(lab, v)
         self.ed_bars.setCurrentIndex(1)
-        e.addWidget(QLabel("Bar-end edits in drops (stutters, reverses, gates)"), 4, 0)
-        e.addWidget(self.ed_bars, 4, 1)
         self.hook_bar = QSpinBox()
         self.hook_bar.setRange(-1, 999)
         self.hook_bar.setValue(-1)
-        self.hook_bar.setSpecialValueText("Auto (first drop)")
+        self.hook_bar.setSpecialValueText("Auto (most repeated phrase)")
         self.hook_bar.setPrefix("bar ")
-        self.hook_bar.setToolTip("Where the 2-bar hook for chops and callbacks is taken from (song bars, see Section plan)")
-        e.addWidget(QLabel("Hook from"), 5, 0)
-        e.addWidget(self.hook_bar, 5, 1)
+        self.hook_bar.setToolTip("Where the 2-bar hook for chops, callbacks, tags and vocal stutters is taken from "
+                                 "(song bars, see Section plan). Auto finds the phrase that comes back most often.")
+        for i, (lab, wd) in enumerate((("Into drops", self.ed_into_drop), ("Into switch-ups", self.ed_into_switch),
+                                       ("Back from switch-ups", self.ed_into_return),
+                                       ("Hook chops on switch-ups", self.ed_chops), ("Vocal tags", self.ed_tags))):
+            e.addWidget(QLabel(lab), i, 0)
+            e.addWidget(wd, i, 1)
+        e.addWidget(self.ed_callback, 5, 0, 1, 2)
+        e.addWidget(QLabel("Bar-end edits in drops (stutters, reverses, gates)"), 6, 0)
+        e.addWidget(self.ed_bars, 6, 1)
+        e.addWidget(QLabel("Hook from"), 7, 0)
+        e.addWidget(self.hook_bar, 7, 1)
         h.addWidget(eb, 3)
         for wd in (self.sw_style, self.sw_where):
             wd.currentIndexChanged.connect(self._refresh_plan)
         return w
 
-    PLAN_COLS = ["Section", "Beat", "Original", "Stutter in", "Tape stop in", "Hook chops", "Callback"]
+    PLAN_COLS = ["Section", "Beat", "Original", "Into", "Hook chops", "Callback", "Vocal tags"]
 
     def _plan_tab(self):
         w = QWidget()
@@ -748,7 +772,8 @@ class RemixPanel(QWidget):
 
     def _fill_plan(self, rows):
         self._plan_busy = True
-        self.plan_rows = [dict(r) for r in rows]
+        self.plan_rows = [ed.norm_row(r) for r in rows]
+        rows = self.plan_rows
         tb = self.plan_tbl
         tb.setRowCount(len(rows))
         from PySide6.QtWidgets import QTableWidgetItem
@@ -756,14 +781,16 @@ class RemixPanel(QWidget):
             it = QTableWidgetItem(("🔀 " if r["beat"] == "switch" else "") + ed.plan_text(r))
             it.setFlags(it.flags() & ~Qt.ItemIsEditable)
             tb.setItem(i, 0, it)
-            for col, key, choices in ((1, "beat", ed.BEAT_CHOICES), (2, "orig", ed.ORIG_CHOICES)):
+            for col, key, choices in ((1, "beat", ed.BEAT_CHOICES), (2, "orig", ed.ORIG_CHOICES),
+                                      (3, "into", ed.INTO_CHOICES), (4, "chops", ed.CHOP_CHOICES),
+                                      (5, "callback", ed.CALLBACK_CHOICES)):
                 cb = QComboBox()
                 for val, lab in choices:
                     cb.addItem(lab, val)
                 cb.setCurrentIndex(max(0, cb.findData(r[key])))
                 cb.currentIndexChanged.connect(lambda _x, i=i, key=key, cb=cb: self._plan_set(i, key, cb.currentData()))
                 tb.setCellWidget(i, col, cb)
-            for col, key in ((3, "stutter"), (4, "tapestop"), (5, "chops"), (6, "callback")):
+            for col, key in ((6, "tags"),):
                 holder = QWidget()
                 hl = QHBoxLayout(holder)
                 hl.setContentsMargins(0, 0, 0, 0)
@@ -785,6 +812,136 @@ class RemixPanel(QWidget):
                 it.setText(("🔀 " if val == "switch" else "") + ed.plan_text(self.plan_rows[i]))
         self.plan_edited = True
         self.plan_lbl.setText("✎ Your plan (↺ Auto plan to start over).")
+
+    CS_KNOBS = [("chop", "Chopping", "How often it backs it up on the beat (more in hooks / drops, none in the intro)"),
+                ("lowpass", "Low-pass", "How dark it gets (it closes further in breakdowns)"),
+                ("vinyl", "Vinyl", "Crackle, hiss, wow & flutter"),
+                ("reverb", "Reverb", "Space"),
+                ("saturation", "Tape", "Tape saturation: warmth and grit"),
+                ("sub", "Sub", "Low-end weight"),
+                ("echo", "Echo throws", "Echoes at the ends of phrases going into breakdowns / builds"),
+                ("width", "Width", "Stereo width (100 = as it is)")]
+
+    def _screw_panel(self):
+        from . import screw
+        box = QGroupBox("Chopped && Screwed: a slowed-down 808 switch-up of the song, chopped in whole bars")
+        g = QGridLayout(box)
+        self.cs_preset = QComboBox()
+        for k, p in screw.PRESETS.items():
+            self.cs_preset.addItem(p["label"], k)
+        self.cs_slow = QComboBox()
+        for k, lab in screw.SLOW_MODES:
+            self.cs_slow.addItem(lab, k)
+        self.cs_rate = QSpinBox()
+        self.cs_rate.setRange(50, 100)
+        self.cs_rate.setSuffix(" % speed")
+        self.cs_semis = QDoubleSpinBox()
+        self.cs_semis.setRange(-12, 12)
+        self.cs_semis.setSingleStep(0.5)
+        self.cs_semis.setSuffix(" st extra pitch")
+        self.cs_pitch_lbl = QLabel("")
+        self.cs_pitch_lbl.setStyleSheet("color:#7b8494")
+        self.cs_beat = QComboBox()
+        self.cs_beat.addItem("No new beat (just the slowed song)", "")
+        if self.sl_ok:
+            try:
+                by = {x[0]: x for x in studiolab.styles()}
+                for sid in ["switchup_808", "switchup_808_hard", "switchup_808_dj", "screwed_slab", "memphis_phonk",
+                            "ethereal_wave", "phonk", "trap", "dark_drill", "plugg"]:
+                    if sid in by:
+                        self.cs_beat.addItem(by[sid][1], sid)
+            except Exception as e:
+                print("Could not list genres:", e)
+        self.cs_beat.setToolTip("The 808 beat that takes over the song's drums & bass after the intro "
+                                "(written in the slowed song's key and chords)")
+        self.cs_beat.insertItem(1, "808 on 1 and 3 under the song (keeps its drums)", "kick808")
+        self.cs_rolls = QCheckBox("Rolled bars (the phrase's last beat in quarters, 8ths, 16ths)")
+        self.cs_follow = QCheckBox("808 plays the song's own bassline")
+        self.cs_follow.setChecked(True)
+        self.cs_engine = QComboBox()
+        self.cs_engine.addItem("Built-in stems (fast)", "dsp")
+        if stem_mod.demucs_available():
+            self.cs_engine.addItem("AI stems - Demucs (cleaner)", "demucs")
+            self.cs_engine.setCurrentIndex(1)
+        self.cs_engine.setToolTip("How the song's own drums & bass are taken out under the 808. Demucs is much "
+                                  "cleaner (install it from the AI button at the top of the window).")
+        self.cs_mute_song = QCheckBox("Mute song")
+        self.cs_mute_beat = QCheckBox("Mute 808")
+        for c in (self.cs_mute_song, self.cs_mute_beat):
+            c.setToolTip("Listening aid: hear one part alone in the preview")
+        self.cs_glide = QCheckBox("Intro slows down from full speed (no new beat only)")
+        self.cs_brake = QCheckBox("Brake at the end")
+        g.addWidget(QLabel("Preset"), 0, 0)
+        g.addWidget(self.cs_preset, 0, 1)
+        g.addWidget(QLabel("Slowdown"), 0, 2)
+        g.addWidget(self.cs_slow, 0, 3)
+        g.addWidget(self.cs_rate, 1, 1)
+        g.addWidget(self.cs_semis, 1, 3)
+        g.addWidget(self.cs_pitch_lbl, 1, 4, 1, 2)
+        g.addWidget(QLabel("808 beat"), 2, 0)
+        g.addWidget(self.cs_beat, 2, 1)
+        g.addWidget(self.cs_rolls, 2, 2, 1, 2)
+        g.addWidget(self.cs_follow, 2, 4, 1, 2)
+        g.addWidget(QLabel("Stems"), 5, 0)
+        g.addWidget(self.cs_engine, 5, 1)
+        g.addWidget(self.cs_glide, 5, 2, 1, 2)
+        g.addWidget(self.cs_brake, 5, 4)
+        g.addWidget(self.cs_mute_song, 5, 5)
+        g.addWidget(self.cs_mute_beat, 5, 6)
+        self.cs_knobs = {}
+        for i, (k, lab, tip) in enumerate(self.CS_KNOBS):
+            sp = QSpinBox()
+            sp.setRange(0, 200 if k == "width" else 100)
+            sp.setSuffix(" %")
+            sp.setToolTip(tip)
+            l_ = QLabel(lab)
+            l_.setToolTip(tip)
+            r, c = 3 + i // 4, (i % 4) * 2
+            g.addWidget(l_, r, c)
+            g.addWidget(sp, r, c + 1)
+            self.cs_knobs[k] = sp
+        self._cs_loading = False
+
+        def load(*_):
+            p = screw.PRESETS[self.cs_preset.currentData()]
+            self._cs_loading = True
+            self.cs_slow.setCurrentIndex(max(0, self.cs_slow.findData(p["slow"])))
+            self.cs_rate.setValue(int(round(p["rate"] * 100)))
+            self.cs_semis.setValue(p["semis"])
+            self.cs_glide.setChecked(p["glide"])
+            self.cs_rolls.setChecked(p.get("rolls", False))
+            self.cs_beat.setCurrentIndex(max(0, self.cs_beat.findData(p.get("beat", ""))))
+            self.cs_brake.setChecked(p["brake"])
+            for k, sp in self.cs_knobs.items():
+                sp.setValue(int(round(p[k] * 100)))
+            self._cs_loading = False
+            pitch()
+
+        def pitch(*_):
+            import math
+            m = self.cs_slow.currentData()
+            self.cs_semis.setEnabled(m != "classic")
+            st = (round(12 * math.log2(self.cs_rate.value() / 100)) if m != "modern" else 0) + \
+                (self.cs_semis.value() if m != "classic" else 0)
+            self.cs_pitch_lbl.setText(f"= {round(st):+d} semitones (kept in tune)")
+
+        self.cs_preset.currentIndexChanged.connect(load)
+        for w in (self.cs_slow, ):
+            w.currentIndexChanged.connect(pitch)
+        self.cs_rate.valueChanged.connect(pitch)
+        self.cs_semis.valueChanged.connect(pitch)
+        self.cs_preset.setCurrentIndex(max(0, self.cs_preset.findData(self.cfg.value("cs_preset", "classic"))))
+        load()
+        return box
+
+    def _screw_settings(self):
+        d = {"slow": self.cs_slow.currentData(), "rate": self.cs_rate.value() / 100, "semis": self.cs_semis.value(),
+             "glide": self.cs_glide.isChecked(), "brake": self.cs_brake.isChecked(),
+             "beat": self.cs_beat.currentData() or "", "rolls": self.cs_rolls.isChecked(),
+             "follow_bass": self.cs_follow.isChecked(), "mute_song": self.cs_mute_song.isChecked(),
+             "mute_beat": self.cs_mute_beat.isChecked()}
+        d.update({k: sp.value() / 100 for k, sp in self.cs_knobs.items()})
+        return d
 
     def _mashmix_panel(self):
         box = QGroupBox("Mashup mix: each song plays its drop, then the next song's vocals / music come in over its "
@@ -919,13 +1076,19 @@ class RemixPanel(QWidget):
     def _mode_changed(self, *_):
         m = self.m()
         mm = m == "mashmix"
+        cs = m == "screw"
         self.mm_box.setVisible(mm)
-        self.row_w.setVisible(not mm)
+        self.cs_box.setVisible(cs)
+        self.row_w.setVisible(not mm and not cs)
         self.slot_a.setVisible(not mm)
         self.btn_preview.setText("⚡ Preview the first mashup" if mm else "⚡ Preview (40 s at the drop)")
         self.btn_render.setText("💾 Render mix…" if mm else "💾 Render remix…")
         if mm:
             self.slot_b.setVisible(False)
+            return
+        if cs:
+            self.slot_b.setVisible(False)
+            self.slot_a.title.setText("<b>Song</b>")
             return
         mash = m == "mashup"
         self.slot_a.title.setText("<b>Song A</b>" if mash else "<b>Song</b>")
@@ -1055,14 +1218,23 @@ class RemixPanel(QWidget):
             switch_style=self.sw_style.currentData() or "", switch_where=self.sw_where.currentData() or "off",
             switch_add=[g for g, c in self.sw_parts.items() if c.isChecked()],
             switch_kit=self.sw_kit.currentData() or "",
-            stutters=self.ed_stutter.isChecked(), tapestops=self.ed_tape.isChecked(),
-            chops=self.ed_chops.isChecked(), callbacks=self.ed_callback.isChecked(),
+            into_drop=self.ed_into_drop.currentData() or "none", into_switch=self.ed_into_switch.currentData() or "none",
+            into_return=self.ed_into_return.currentData() or "none", chops=self.ed_chops.currentData() or "off",
+            tags=self.ed_tags.currentData() or "off", callbacks=self.ed_callback.isChecked(),
             bar_edits=self.ed_bars.currentData() or "off", hook_bar=self.hook_bar.value())
+        if m == "screw":
+            s.screw = self._screw_settings()
+            s.stems_engine = self.cs_engine.currentData() or "dsp"
+            if save:
+                self.cfg.setValue("cs_preset", self.cs_preset.currentData())
         if with_plan and self.plan_edited and self.plan_rows and m in ("layer", "genre"):
             s.plan = [dict(r) for r in self.plan_rows]
         if save:
             for k, v in (("mode", m), ("style", s.style), ("seed", s.seed), ("cfg_kit", s.kit),
-                         ("cfg_sw_kit", s.switch_kit), ("sw_style", s.switch_style), ("sw_where", s.switch_where)):
+                         ("cfg_sw_kit", s.switch_kit), ("sw_style", s.switch_style), ("sw_where", s.switch_where),
+                         ("ed_into_drop", s.into_drop), ("ed_into_switch", s.into_switch),
+                         ("ed_into_return", s.into_return), ("ed_chops", s.chops), ("ed_tags", s.tags),
+                         ("ed_callback", "true" if s.callbacks else "false")):
                 self.cfg.setValue(k, v)
         return s
 
@@ -1085,7 +1257,7 @@ class RemixPanel(QWidget):
             except ValueError as e:
                 QMessageBox.warning(self, "Remix", str(e))
                 return
-        if s.mode != "mashup" and not s.add and s.mode == "layer":
+        if not s.add and s.mode == "layer":
             QMessageBox.information(self, "Remix", "Tick at least one new part to add.")
             return
         window = None
@@ -1099,6 +1271,8 @@ class RemixPanel(QWidget):
             if b:
                 stem += " x " + os.path.splitext(os.path.basename(b))[0]
             name = f"{stem} ({s.style} remix).wav" if s.add else f"{stem} (mashup).wav"
+            if s.mode == "screw":
+                name = f"{stem} (chopped and screwed).wav"
             out, _ = QFileDialog.getSaveFileName(self, "Save remix", os.path.join(os.path.dirname(a), name),
                                                  "WAV (*.wav);;FLAC (*.flac);;MP3 (*.mp3)")
             if not out:

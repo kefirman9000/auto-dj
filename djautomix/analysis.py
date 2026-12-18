@@ -11,7 +11,7 @@ import librosa
 import scipy.ndimage
 import scipy.signal
 
-ANALYSIS_VERSION = 17
+ANALYSIS_VERSION = 18
 SR = 22050
 HOP = 512
 
@@ -340,7 +340,24 @@ def choose_tempo(bpm0, env):
     return best
 
 
-def _fit_grid(beat_times, oenv, duration):
+def kick_onsets(y, sr):
+    """Kick-drum attack times (s), ~6 ms resolution: onsets of the signal below 120 Hz."""
+    import scipy.signal as sps
+    try:
+        lo = sps.sosfilt(sps.butter(4, 120, fs=sr, output="sos"), y).astype(np.float32)
+        return librosa.onset.onset_detect(y=lo, sr=sr, units="time", hop_length=128)
+    except Exception:
+        return None
+
+
+def kick_coherence(kicks, bpm):
+    """How consistently the kick onsets (seconds) fall on one phase of a `bpm` grid (0 = random, 1 = all)."""
+    if kicks is None or len(kicks) < 16:
+        return 0.0
+    return float(abs(np.mean(np.exp(2j * np.pi * np.asarray(kicks) * bpm / 60.0))))
+
+
+def _fit_grid(beat_times, oenv, duration, kicks=None):
     """Fit a constant-tempo beat grid to tracked beats and refine its phase
     against the onset envelope. Returns (period, t0, stability)."""
     if len(beat_times) < 8:
@@ -368,12 +385,70 @@ def _fit_grid(beat_times, oenv, duration):
         return best
 
     _, b1, _ = search(np.arange(bpm * 0.97, bpm * 1.03, 0.05), 48)
-    _, b2, ph = search(np.arange(b1 - 0.1, b1 + 0.1, 0.005), 160)
-    # snap to a "nice" tempo when very close (most produced music is integer BPM)
-    if abs(b2 - round(b2)) < 0.06:
-        _, b2, ph = search([float(round(b2))], 400)
-    elif abs(b2 * 2 - round(b2 * 2)) < 0.03:
-        _, b2, ph = search([round(b2 * 2) / 2], 400)
+    s2, b2, ph = search(np.arange(b1 - 0.1, b1 + 0.1, 0.005), 160)
+
+    # triplet check: a grid at 4/3 or 2/3 of the real tempo only meets the beat every 3rd beat, so the
+    # tempo whose grid sits on far more of the onsets wins (each folded into the same DJ tempo range)
+    def fold(b):
+        while b < TEMPO_MIN:
+            b *= 2
+        while b >= TEMPO_MAX:
+            b /= 2
+        return b
+
+    def kpeak(b, width):
+        """The tempo near b where the kicks line up best (0.002 BPM steps) -> (coherence, bpm)."""
+        bs = np.arange(b - width, b + width, 0.002)
+        cs = [kick_coherence(kicks, x) for x in bs]
+        i = int(np.argmax(cs))
+        return cs[i], float(bs[i])
+
+    switched = False
+    if kicks is not None and len(kicks) >= 32:
+        k0, kb = kpeak(b2, 0.3)
+        best = (k0, kb)
+        # every tempo in the DJ range, scored by how well the kicks line up with it (catches 4:3, 2:3, 4:5...)
+        kt = np.asarray(kicks, float)
+        grid = np.arange(TEMPO_MIN, TEMPO_MAX, 0.05)
+        sc = np.abs(np.exp(2j * np.pi * np.outer(grid / 60.0, kt)).mean(axis=1))
+        for i in np.argsort(sc)[::-1][:5]:
+            c = float(grid[i])
+            if abs(c / b2 - 1) < 0.02 or abs(c / b2 - 2) < 0.04 or abs(c / b2 - 0.5) < 0.01:
+                continue
+            kc, cb = kpeak(c, 0.1)
+            if os.environ.get("DJAM_DEBUG"):
+                print(f"  tempo {b2:.2f} kicks {k0:.3f} @ {kb:.3f}; scan -> {cb:.3f} kicks {kc:.3f}")
+            if kc > best[0] * 1.4 and kc > 0.1:
+                best = (kc, cb)
+        if best[1] != kb:
+            # swing: swung kicks sit on triplet positions, so a grid 1.5x the real beat can fit them best;
+            # when 2/3 of the new tempo fits nearly as well, that slower one is the beat
+            alt = best[1] * 2 / 3
+            if alt >= TEMPO_MIN * 0.98:
+                ka, ab = kpeak(alt, 0.1)
+                if os.environ.get("DJAM_DEBUG"):
+                    print(f"  swing check: {best[1]:.3f} ({best[0]:.3f}) vs {ab:.3f} ({ka:.3f})")
+                if ka >= 0.55 * best[0] and ka > 0.1:
+                    best = (ka, ab)
+        if best[1] != kb:
+            b2 = best[1]                  # triplet / 4:3 error: the kicks only meet the old grid every 3rd beat
+            switched = True
+        elif k0 > 0.05:
+            b2 = kb                       # fine tempo from the kicks: the whole song's worth of them, no drift
+    # snap to a "nice" tempo (most produced music is integer BPM), but only when the grid would drift
+    # less than ~15 ms over the whole song or the kicks fit it just as well
+    kb_c = kick_coherence(kicks, b2)
+    for nice in (float(round(b2)), round(b2 * 2) / 2):
+        if duration * abs(1 - b2 / nice) < 0.015 or (kb_c > 0.05 and kick_coherence(kicks, nice) >= 0.985 * kb_c):
+            b2 = nice
+            break
+    _, b2, ph = search([b2], 400)
+    if switched and kicks is not None and len(kicks) >= 32:
+        # the grid's phase came from a search led by the wrong tempo: put the beats where the kicks are
+        kt = np.asarray(kicks, float)
+        z = np.mean(np.exp(2j * np.pi * kt * b2 / 60.0))
+        if abs(z) > 0.1:
+            ph = (np.angle(z) / (2 * np.pi)) * 60.0 / b2
     period = 60.0 / b2
     t0 = ph % period
     grid = np.arange(t0, duration, period)
@@ -556,7 +631,8 @@ def analyze(path):
     phase_env = oenv[:m] / (oenv.max() + 1e-9) + 1.5 * low_on[:m] / (low_on.max() + 1e-9)
     _, beats = librosa.beat.beat_track(onset_envelope=phase_env, sr=sr, hop_length=HOP,
                                        start_bpm=124, tightness=120, units="time")
-    period, t0, stability = _fit_grid(np.asarray(beats), phase_env, duration)
+    kicks = kick_onsets(y, sr)
+    period, t0, stability = _fit_grid(np.asarray(beats), phase_env, duration, kicks)
     grid = np.arange(t0, duration, period)
 
     # --- precise beat phase: fold kick/snare attacks onto the grid (~3 ms resolution)
